@@ -1,0 +1,44 @@
+{
+  "display_name": "DT-QDC（中文驾考理论题） · bilstm_attn · 回归 0–1 · qo · seed42",
+  "dataset": "dtqdc",
+  "dataset_display_name": "DT-QDC（中文驾考理论题）",
+  "language": "zh",
+  "model": "bilstm_attn",
+  "task": "regression",
+  "input_mode": "qo",
+  "seed": 42,
+  "artifact": "best_model.pt",
+  "loadable_in_app": true,
+  "num_classes": 5,
+  "class_names": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5"
+  ],
+  "class_names_zh": [
+    "1 级",
+    "2 级",
+    "3 级",
+    "4 级",
+    "5 级"
+  ],
+  "best_epoch": 2,
+  "params": 1152642,
+  "test_metrics": {
+    "rmse": 0.12774221932601232,
+    "mae": 0.09757888702497533,
+    "pearson": 0.5470229812151677,
+    "spearman": 0.5750460277297784,
+    "r2": 0.2968765299229008,
+    "level_accuracy": 0.3201871657754011,
+    "level_macro_f1": 0.24863155024814834,
+    "level_weighted_f1": 0.2690253613545285,
+    "level_qwk": 0.4198385824575941,
+    "level_balanced_accuracy": 0.2801190991902017,
+    "level_ordinal_mae": 0.8803475935828877
+  },
+  "encoder_name": null,
+  "created_at": "2026-12-17 18:08:38"
+}

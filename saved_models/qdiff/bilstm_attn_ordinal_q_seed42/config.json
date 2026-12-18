@@ -1,0 +1,76 @@
+{
+  "dataset": "qdiff",
+  "dataset_display_name": "QDIFF Science QA（英文科学问答）",
+  "language": "en",
+  "model": "bilstm_attn",
+  "task": "ordinal",
+  "input_mode": "q",
+  "seed": 42,
+  "num_classes": 3,
+  "class_names": [
+    "easy",
+    "medium",
+    "hard"
+  ],
+  "class_names_zh": [
+    "简单",
+    "中等",
+    "困难"
+  ],
+  "created_at": "2026-12-17 18:03:15",
+  "environment": {
+    "python": "3.10.11",
+    "platform": "Windows-10-10.0.26300-SP0",
+    "torch": "2.14.1+cpu",
+    "device": "cpu",
+    "cuda_available": false,
+    "transformers": "5.20.2"
+  },
+  "model_name": "bilstm_attn",
+  "max_len": 128,
+  "class_score_centers": [
+    0.0,
+    0.5,
+    1.0
+  ],
+  "label_thresholds": [
+    0.25,
+    0.75
+  ],
+  "model_kwargs": {
+    "vocab_size": 2250,
+    "embed_dim": 128,
+    "hidden_dim": 128,
+    "num_layers": 2,
+    "dropout": 0.3,
+    "num_classes": 3,
+    "task": "ordinal",
+    "pad_id": 0,
+    "use_attention": true
+  },
+  "encoder_name": null,
+  "tokenizer_name": null,
+  "resolved_hyperparams": {
+    "epochs": 12,
+    "batch_size": 64,
+    "lr": 0.001,
+    "weight_decay": 0.0001,
+    "dropout": 0.3,
+    "seed": 42,
+    "balance_train": false,
+    "max_samples": null,
+    "use_amp": true
+  },
+  "command": "train.py --dataset qdiff --model bilstm_attn --task ordinal --epochs 12 --batch_size 64 --seed 42 --out_dir saved_models/qdiff/bilstm_attn_ordinal_q_seed42",
+  "split_sizes": {
+    "train": 2768,
+    "val": 308,
+    "test": 342
+  },
+  "vocab_size": 2250,
+  "min_freq": 2,
+  "balance_train": false,
+  "reg_loss": null,
+  "class_weight": false,
+  "label_smoothing": 0.0
+}

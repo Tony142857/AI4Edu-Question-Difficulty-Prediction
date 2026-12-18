@@ -1,0 +1,37 @@
+{
+  "display_name": "QDIFF Science QA（英文科学问答） · bilstm_attn · 有序分类 · q · seed42",
+  "dataset": "qdiff",
+  "dataset_display_name": "QDIFF Science QA（英文科学问答）",
+  "language": "en",
+  "model": "bilstm_attn",
+  "task": "ordinal",
+  "input_mode": "q",
+  "seed": 42,
+  "artifact": "best_model.pt",
+  "loadable_in_app": true,
+  "num_classes": 3,
+  "class_names": [
+    "easy",
+    "medium",
+    "hard"
+  ],
+  "class_names_zh": [
+    "简单",
+    "中等",
+    "困难"
+  ],
+  "best_epoch": 6,
+  "params": 1079171,
+  "test_metrics": {
+    "accuracy": 0.6286549707602339,
+    "macro_f1": 0.6047299559487237,
+    "weighted_f1": 0.6225148292241527,
+    "qwk": 0.5042356701410005,
+    "balanced_accuracy": 0.6041240473862157,
+    "ordinal_mae": 0.4473684210526316,
+    "score_mae": 0.2318711732865249,
+    "score_rmse": 0.33703222981765774
+  },
+  "encoder_name": null,
+  "created_at": "2026-12-17 18:04:28"
+}

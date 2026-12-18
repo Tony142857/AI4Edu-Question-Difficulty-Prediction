@@ -1,0 +1,66 @@
+# ---------------------------------------------------------------------------
+# Python bytecode / caches
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+*.egg-info/
+build/
+dist/
+
+# ---------------------------------------------------------------------------
+# Virtual environments / local caches (project-local only)
+# ---------------------------------------------------------------------------
+.venv/
+venv/
+.cache/
+
+# ---------------------------------------------------------------------------
+# Datasets: only the tiny synthetic sample is tracked.
+# Raw / processed datasets stay local (never commit large or licensed data).
+# ---------------------------------------------------------------------------
+data/*
+!data/sample.csv
+
+# ---------------------------------------------------------------------------
+# Training outputs: large checkpoints / runs / logs stay local.
+# Summary tables, figures and local demo results can be committed.
+# ---------------------------------------------------------------------------
+results/runs/
+results/logs/
+results/*.zip
+saved_models/**/checkpoint.pt
+*.log
+
+# ---------------------------------------------------------------------------
+# Local packaging / backup / temp artifacts
+# ---------------------------------------------------------------------------
+upload_bundle/
+*.part
+*.tmp
+*.bak
+*.swp
+
+# ---------------------------------------------------------------------------
+# Streamlit secrets / local env
+# ---------------------------------------------------------------------------
+.streamlit/secrets.toml
+.env
+
+# ---------------------------------------------------------------------------
+# OS / editor files
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/

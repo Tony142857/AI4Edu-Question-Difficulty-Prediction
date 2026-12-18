@@ -1,0 +1,31 @@
+id,question,options,context,label,class_label,class_name,split,source
+sample_0001,一年有多少个月？,10 个月 || 11 个月 || 12 个月 || 13 个月,,0.1767,0,easy,train,synthetic_demo
+sample_0002,水的沸点在标准大气压下是多少摄氏度？,80 || 90 || 100 || 110,,0.103,0,easy,train,synthetic_demo
+sample_0003,中国的首都是哪座城市？,上海 || 北京 || 广州 || 深圳,,0.133,0,easy,train,synthetic_demo
+sample_0004,一周有几天？,5 天 || 6 天 || 7 天 || 8 天,,0.1268,0,easy,val,synthetic_demo
+sample_0005,太阳从哪个方向升起？,东 || 南 || 西 || 北,,0.1884,0,easy,test,synthetic_demo
+sample_0006,What is the capital of France?,London || Paris || Berlin || Rome,,0.1812,0,easy,train,synthetic_demo
+sample_0007,How many days are in a week?,Five || Six || Seven || Eight,,0.2071,0,easy,train,synthetic_demo
+sample_0008,Which color do you get by mixing red and blue?,Green || Purple || Orange || Yellow,,0.1104,0,easy,train,synthetic_demo
+sample_0009,What is 2 + 2?,3 || 4 || 5 || 6,,0.1506,0,easy,val,synthetic_demo
+sample_0010,Which animal is known as the king of the jungle?,Tiger || Lion || Elephant || Bear,,0.1036,0,easy,test,synthetic_demo
+sample_0011,光合作用主要在植物细胞的哪个结构中发生？,线粒体 || 叶绿体 || 细胞核 || 液泡,,0.455,1,medium,train,synthetic_demo
+sample_0012,一次函数 y=2x+1 的图像与 y 轴交于点？,"(0,1) || (1,0) || (0,2) || (2,0)",,0.5009,1,medium,train,synthetic_demo
+sample_0013,历史上丝绸之路最早开通于哪个朝代？,秦朝 || 西汉 || 唐朝 || 明朝,,0.4242,1,medium,train,synthetic_demo
+sample_0014,一个标准大气压下，冰的熔点是多少摄氏度？,0 || 10 || -10 || 100,,0.4518,1,medium,val,synthetic_demo
+sample_0015,牛顿第一定律又被称为？,惯性定律 || 万有引力定律 || 作用力与反作用力定律 || 能量守恒定律,,0.524,1,medium,test,synthetic_demo
+sample_0016,Which organelle is responsible for photosynthesis in plant cells?,mitochondrion || chloroplast || nucleus || vacuole,,0.5072,1,medium,train,synthetic_demo
+sample_0017,What is the derivative of x^2 with respect to x?,x || 2x || x^2 || 2,,0.4553,1,medium,train,synthetic_demo
+sample_0018,Which gas is most abundant in Earth's atmosphere?,oxygen || nitrogen || carbon dioxide || argon,,0.5143,1,medium,train,synthetic_demo
+sample_0019,What is the value of sin(30°)?,0 || 0.5 || 1 || √3/2,,0.5495,1,medium,val,synthetic_demo
+sample_0020,Which dynasty first opened the Silk Road?,Qin || Han || Tang || Ming,,0.421,1,medium,test,synthetic_demo
+sample_0021,设函数 f(x)=x^3-3x，若方程 f(x)=a 有三个不同实根，则实数 a 的取值范围是？,"(-2,2) || [-2,2] || (-∞,2) || [2,+∞)",,0.8728,2,hard,train,synthetic_demo
+sample_0022,在量子力学中，描述粒子波函数随时间演化的基本方程是？,薛定谔方程 || 麦克斯韦方程组 || 纳维-斯托克斯方程 || 欧拉方程,,0.8577,2,hard,train,synthetic_demo
+sample_0023,下列关于 DNA 复制的叙述，哪一项是错误的？,半保留复制 || 需要 DNA 聚合酶 || 需要 RNA 引物 || 只发生在细胞核内,,0.8076,2,hard,train,synthetic_demo
+sample_0024,在热力学中，绝热可逆过程满足的关系式是？,PV^γ=常数 || PV=常数 || P+V=常数 || PV^2=常数,,0.7818,2,hard,val,synthetic_demo
+sample_0025,"若矩阵 A 的特征值为 1,2,3，则 A^2+A 的特征值为？","1,2,3 || 2,6,12 || 2,5,10 || 3,6,9",,0.894,2,hard,test,synthetic_demo
+sample_0026,Which equation describes the time evolution of a quantum state?,Schrödinger equation || Maxwell's equations || Navier-Stokes equations || Euler's equation,,0.8071,2,hard,train,synthetic_demo
+sample_0027,"If matrix A has eigenvalues 1, 2, 3, what are the eigenvalues of A^2 + A?","1, 2, 3 || 2, 6, 12 || 2, 5, 10 || 3, 6, 9",,0.773,2,hard,train,synthetic_demo
+sample_0028,"In thermodynamics, which relation holds for a reversible adiabatic process?",PV^γ = const || PV = const || P + V = const || PV^2 = const,,0.7735,2,hard,train,synthetic_demo
+sample_0029,Which statement about DNA replication is FALSE?,It is semiconservative || It requires DNA polymerase || It requires an RNA primer || It occurs only in the nucleus,,0.8786,2,hard,val,synthetic_demo
+sample_0030,What is the range of a such that x^3 - 3x = a has three distinct real roots?,"(-2, 2) || [-2, 2] || (-∞, 2) || [2, +∞)",,0.8445,2,hard,test,synthetic_demo

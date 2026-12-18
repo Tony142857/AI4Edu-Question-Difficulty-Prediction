@@ -1,0 +1,4 @@
+run,path,dataset,task,model,seed
+bilstm_attn_regression_qo_seed42,results/figures/bilstm_attn_regression_qo_seed42.png,dtqdc,regression,bilstm_attn,42
+bilstm_attn_classification_q_seed42,results/figures/bilstm_attn_classification_q_seed42.png,qdiff,classification,bilstm_attn,42
+bilstm_attn_ordinal_q_seed42,results/figures/bilstm_attn_ordinal_q_seed42.png,qdiff,ordinal,bilstm_attn,42

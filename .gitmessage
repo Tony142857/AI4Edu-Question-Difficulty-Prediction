@@ -1,0 +1,17 @@
+# <type>(<scope>): <简短标题，中文或英文均可，<= 72 字符>
+#
+# 可选 type:
+#   feat     新功能（模型 / 训练脚本 / Web 功能等）
+#   fix      修复 bug 或结果错误
+#   docs     文档、README、注释
+#   test     测试相关
+#   refactor 重构（不改变行为）
+#   chore    工程配置、依赖、脚本、清理
+#
+# 可选 scope 示例: data, train, models, results, app, scripts, docs, git
+#
+# 正文（可选）：说明“为什么改 / 改了什么 / 如何验证”
+# 空行后写正文；每行建议 <= 72 字符。
+#
+# 关联 issue / 备注（可选）：
+#   Refs: #123

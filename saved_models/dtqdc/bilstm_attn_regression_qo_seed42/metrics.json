@@ -1,0 +1,68 @@
+{
+  "dataset": "dtqdc",
+  "dataset_display_name": "DT-QDC（中文驾考理论题）",
+  "language": "zh",
+  "model": "bilstm_attn",
+  "task": "regression",
+  "input_mode": "qo",
+  "seed": 42,
+  "num_classes": 5,
+  "class_names": [
+    "1",
+    "2",
+    "3",
+    "4",
+    "5"
+  ],
+  "class_names_zh": [
+    "1 级",
+    "2 级",
+    "3 级",
+    "4 级",
+    "5 级"
+  ],
+  "created_at": "2026-12-17 18:08:38",
+  "environment": {},
+  "params": 1152642,
+  "best_epoch": 2,
+  "best_val_metric": 0.1263555180425396,
+  "monitor": "rmse",
+  "higher_is_better": false,
+  "train_time_sec": 438.01494884490967,
+  "epochs_ran": 7,
+  "test_loss": 0.01631807449228942,
+  "split_sizes": {
+    "train": 11944,
+    "val": 1493,
+    "test": 1496
+  },
+  "checkpoint_saved": true,
+  "test_metrics": {
+    "rmse": 0.12774221932601232,
+    "mae": 0.09757888702497533,
+    "pearson": 0.5470229812151677,
+    "spearman": 0.5750460277297784,
+    "r2": 0.2968765299229008,
+    "level_accuracy": 0.3201871657754011,
+    "level_macro_f1": 0.24863155024814834,
+    "level_weighted_f1": 0.2690253613545285,
+    "level_qwk": 0.4198385824575941,
+    "level_balanced_accuracy": 0.2801190991902017,
+    "level_ordinal_mae": 0.8803475935828877
+  },
+  "val_metrics": {
+    "rmse": 0.1263555180425396,
+    "mae": 0.0970536498563122,
+    "pearson": 0.5322013635553355,
+    "spearman": 0.5448428441886743,
+    "r2": 0.28285782443210206,
+    "level_accuracy": 0.31882116543871397,
+    "level_macro_f1": 0.25007922030724467,
+    "level_weighted_f1": 0.2702791047824253,
+    "level_qwk": 0.40589994108951055,
+    "level_balanced_accuracy": 0.27975473151741126,
+    "level_ordinal_mae": 0.8861352980576022
+  },
+  "artifact": "best_model.pt",
+  "loadable_in_app": true
+}

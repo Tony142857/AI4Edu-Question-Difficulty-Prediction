@@ -1,0 +1,40 @@
+#!/bin/sh
+# Lightweight local pre-commit check:
+#   - syntax-check staged Python files with the project's .venv (if available)
+#   - reject obviously broken Python before it enters history
+# It intentionally avoids heavy operations (no full pytest) so commits stay fast.
+# Skip with: git commit --no-verify
+
+PY=""
+if [ -x ".venv/Scripts/python.exe" ]; then
+    PY=".venv/Scripts/python.exe"
+elif [ -x ".venv/bin/python" ]; then
+    PY=".venv/bin/python"
+fi
+
+if [ -z "$PY" ]; then
+    echo "[pre-commit] project .venv python not found; skipping Python syntax check."
+    exit 0
+fi
+
+files=$(git diff --cached --name-only --diff-filter=ACM -- '*.py')
+if [ -z "$files" ]; then
+    exit 0
+fi
+
+echo "[pre-commit] Python syntax check:"
+printf '%s\n' "$files" | while IFS= read -r f; do
+    if [ -n "$f" ] && [ -f "$f" ]; then
+        "$PY" -c "import ast, sys; p=sys.argv[1]; ast.parse(open(p, encoding='utf-8').read(), filename=p)" "$f" || {
+            echo "[pre-commit] syntax error in: $f"
+            exit 1
+        }
+        echo "  OK  $f"
+    fi
+done
+status=$?
+if [ "$status" -ne 0 ]; then
+    echo "[pre-commit] commit aborted. Fix syntax errors or use: git commit --no-verify"
+    exit 1
+fi
+exit 0

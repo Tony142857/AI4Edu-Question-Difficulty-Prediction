@@ -1,0 +1,621 @@
+# -*- coding: utf-8 -*-
+"""Fast unit/smoke tests for the QDP project (run with pytest)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import train  # noqa: E402
+from data_pipeline import build_input_text, parse_options, prepare_dataset  # noqa: E402
+from data_pipeline.preprocess import load_dataset_bundle  # noqa: E402
+from inference import Predictor  # noqa: E402
+from models import coral_probs_np  # noqa: E402
+from utils import (  # noqa: E402
+    compute_classification_metrics,
+    compute_regression_metrics,
+    encode_text,
+    build_vocab,
+    is_run_complete,
+    map_scores_to_levels,
+    tfidf_analyzer,
+    tokenize_text,
+)
+
+
+# ---------------------------------------------------------------------------
+# Basic utilities
+# ---------------------------------------------------------------------------
+def test_tokenize_mixed_language_and_sep():
+    tokens = tokenize_text("React 19 的新特性 [SEP] 温度是多少？ don't stop")
+    assert "[sep]" in tokens
+    assert "react" in tokens and "19" in tokens
+    assert "温" in tokens and "度" in tokens
+    assert "don't" in tokens
+
+
+def test_build_input_text_modes():
+    q, o, c = "Question?", ["A", "B"], "Passage text."
+    assert build_input_text(q, o, c, "q") == "Question?"
+    assert build_input_text(q, o, c, "qo") == "Question? [SEP] A [SEP] B"
+    assert build_input_text(q, o, c, "qc") == "Question? [SEP] Passage text."
+    assert build_input_text(q, o, c, "qoc") == "Question? [SEP] A [SEP] B [SEP] Passage text."
+    assert build_input_text(q, "", "", "qoc") == "Question?"
+    assert parse_options("A\nB\nC") == ["A", "B", "C"]
+    assert parse_options("A || B") == ["A", "B"]
+    with pytest.raises(ValueError):
+        build_input_text(q, o, c, "qx")
+
+
+def test_vocab_and_encoding():
+    vocab = build_vocab(["hello world", "hello [SEP] world"], max_size=100, min_freq=1)
+    assert vocab["<pad>"] == 0 and vocab["<unk>"] == 1 and vocab["[sep]"] == 2
+    ids = encode_text("hello unknown", vocab, max_len=4)
+    assert len(ids) <= 4
+    assert len(encode_text("", vocab)) == 1
+    feats = tfidf_analyzer("hello world 你好")
+    assert "hello" in feats and "hello world" in feats and "world 你" in feats
+
+
+def test_metrics_and_level_mapping():
+    rm = compute_regression_metrics([0.2, 0.4, 0.6], [0.21, 0.39, 0.61])
+    assert rm["mae"] < 0.02 and rm["rmse"] < 0.02
+    assert rm["pearson"] > 0.99 and rm["r2"] > 0.99
+    cm = compute_classification_metrics([0, 1, 2, 2], [0, 1, 2, 1], num_classes=3)
+    assert cm["accuracy"] == 0.75
+    assert "macro_f1" in cm and "qwk" in cm
+    levels = map_scores_to_levels([0.1, 0.3, 0.6, 0.9], [0.25, 0.75])
+    assert levels.tolist() == [0, 1, 1, 2]
+
+
+def test_bilstm_attn_fp16_no_overflow():
+    """Attention masking/softmax must stay in float32 under fp16 autocast (GPU fp16 regression test)."""
+    from models import build_model
+
+    torch.manual_seed(0)
+    model = build_model(
+        "bilstm_attn", vocab_size=40, embed_dim=16, hidden_dim=16, num_layers=2,
+        dropout=0.0, num_classes=1, task="regression", pad_id=0, use_attention=True,
+    ).eval()
+    ids = torch.randint(1, 40, (3, 7), dtype=torch.long)
+    mask = torch.ones(3, 7, dtype=torch.bool)
+    mask[0, 4:] = False
+    mask[1, 6:] = False
+    ids = ids.masked_fill(~mask, 0)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.float16):
+        out = model(ids, attention_mask=mask)
+        w = model.last_attn_weights
+    assert torch.isfinite(out).all()
+    assert w is not None and w.dtype == torch.float32 and torch.isfinite(w).all()
+    assert torch.allclose(w.sum(dim=1), torch.ones(w.shape[0]), atol=1e-5)
+    # Pure fp16 forward (closest CPU approximation to CUDA AMP fp16 attention path)
+    model_half = build_model(
+        "bilstm_attn", vocab_size=40, embed_dim=16, hidden_dim=16, num_layers=2,
+        dropout=0.0, num_classes=1, task="regression", pad_id=0, use_attention=True,
+    ).half().eval()
+    with torch.no_grad():
+        out_h = model_half(ids, attention_mask=mask)
+    assert torch.isfinite(out_h).all()
+
+
+def test_bilstm_padding_invariance():
+    """Packed Bi-LSTM outputs must not depend on right-padding length."""
+    from models import build_model
+
+    torch.manual_seed(0)
+    model = build_model(
+        "bilstm_attn", vocab_size=20, embed_dim=8, hidden_dim=8, num_layers=2,
+        dropout=0.0, num_classes=3, task="classification", pad_id=0, use_attention=True,
+    )
+    model.eval()
+    seq_a = [5, 6, 7]
+    seq_b = [8, 9]
+    ids_single = torch.tensor([seq_a], dtype=torch.long)
+    with torch.no_grad():
+        out_single = model(ids_single, attention_mask=ids_single.ne(0))
+        attn_single = model.last_attn_weights[:, : len(seq_a)]
+        ids_padded = torch.tensor([seq_a + [0, 0, 0], seq_b + [0, 0, 0, 0]], dtype=torch.long)
+        mask = ids_padded.ne(0)
+        out_padded = model(ids_padded, attention_mask=mask)
+    assert torch.allclose(out_single[0], out_padded[0], atol=1e-5)
+    assert torch.allclose(attn_single[0], model.last_attn_weights[0, : len(seq_a)], atol=1e-5)
+
+
+def test_train_bilstm_without_attention_and_predictor(tmp_path):
+    out = tmp_path / "bilstm_plain"
+    _run_train([
+        "--dataset", "sample", "--model", "bilstm", "--task", "classification",
+        "--epochs", "1", "--batch_size", "8", "--out_dir", str(out),
+    ])
+    cfg = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert cfg["model_kwargs"]["use_attention"] is False
+    predictor = Predictor.load(out / "best_model.pt", device="cpu")
+    res = predictor.predict_texts(["What is 2 + 2? [SEP] 3 [SEP] 4"])[0]
+    assert 0.0 <= res["score"] <= 1.0
+    assert res["attention"] is None
+
+
+def test_build_results_skips_incomplete_runs(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_results
+
+    good = tmp_path / "good"
+    good.mkdir()
+    metrics = {"dataset": "dtqdc", "task": "regression", "model": "mean", "input_mode": "qo", "seed": 42, "test_metrics": {"rmse": 0.1}}
+    (good / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    (good / "config.json").write_text(json.dumps({}), encoding="utf-8")
+    (good / "model_card.json").write_text(json.dumps({}), encoding="utf-8")
+    (good / "predictions_test.csv").write_text("id,y_true_label,y_true_class,y_pred_class,y_pred_score\n", encoding="utf-8")
+    (good / "_SUCCESS.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+
+    runs = build_results.load_runs(tmp_path)
+    assert [r["run"] for r in runs] == ["good"]
+    # Missing _SUCCESS marker on a legacy/edge-complete run can be backfilled.
+    from utils import ensure_success_marker
+
+    (good / "_SUCCESS.json").unlink()
+    assert ensure_success_marker(good) is True
+    assert (good / "_SUCCESS.json").exists()
+    assert ensure_success_marker(good) is False
+
+
+def test_resume_config_mismatch_restarts_fresh(tmp_path, capsys):
+    out = tmp_path / "mismatch_run"
+    base_args = [
+        "--dataset", "sample", "--model", "bilstm_attn", "--task", "regression",
+        "--epochs", "1", "--batch_size", "8", "--out_dir", str(out),
+    ]
+    _run_train(base_args)
+    assert (out / "_SUCCESS.json").exists()
+    # Simulate an interrupted run: checkpoint/best/history remain, final outputs absent.
+    for fname in ["_SUCCESS.json", "metrics.json", "predictions_test.csv", "model_card.json"]:
+        (out / fname).unlink()
+    # Changing a training-critical hyperparameter while resuming must NOT silently load
+    # the old optimizer state; the run restarts cleanly from scratch.
+    _run_train([
+        "--dataset", "sample", "--model", "bilstm_attn", "--task", "regression",
+        "--epochs", "1", "--batch_size", "4", "--resume", "--out_dir", str(out),
+    ])
+    printed = capsys.readouterr().out
+    assert "resume checkpoint config mismatch" in printed
+    cfg = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert cfg["resolved_hyperparams"]["batch_size"] == 4
+    assert (out / "_SUCCESS.json").exists()
+    hist = pd.read_csv(out / "history.csv")
+    assert hist["epoch"].tolist() == [1]
+
+
+def test_ordinal_ensemble_boundary_average(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_results
+
+    runs = []
+    for seed, boundary in [(42, [[0.9, 0.4], [0.9, 0.7]]), (43, [[0.8, 0.6], [0.8, 0.7]])]:
+        rdir = tmp_path / f"run_seed{seed}"
+        rdir.mkdir()
+        pd.DataFrame(
+            {
+                "id": ["1", "2"],
+                "y_true_label": [0.5, 1.0],
+                "y_true_class": [1, 2],
+                "y_pred_class": [1, 2],
+                "y_pred_name": ["medium", "hard"],
+                "y_pred_score": [0.5, 1.0],
+                "boundary_0": [r[0] for r in boundary],
+                "boundary_1": [r[1] for r in boundary],
+            }
+        ).to_csv(rdir / "predictions_test.csv", index=False)
+        (rdir / "config.json").write_text(
+            json.dumps({"num_classes": 3, "class_score_centers": [0.0, 0.5, 1.0]}), encoding="utf-8"
+        )
+        runs.append(
+            {
+                "run": f"run_seed{seed}", "run_dir": str(rdir), "dataset": "qdiff", "task": "ordinal",
+                "model": "bilstm_attn", "input_mode": "q", "seed": seed,
+            }
+        )
+    ens = build_results.compute_ensembles(runs, tmp_path)
+    assert ens is not None and len(ens) == 1
+    row = ens.iloc[0]
+    # avg boundary row1 = [0.85, 0.5] -> level 1; row2 = [0.85, 0.7] -> level 2 -> accuracy 1.0
+    assert row["method"] == "mean_boundary_threshold"
+    assert row["n_seeds"] == 2
+    assert abs(row["accuracy"] - 1.0) < 1e-9
+
+
+def test_sigmoid_mse_loss_matches_eval_decode():
+    crit = train._SigmoidLoss(torch.nn.MSELoss())
+    logits = torch.zeros(2, dtype=torch.float32)
+    targets = torch.ones(2, dtype=torch.float32)
+    # sigmoid(0)=0.5 -> MSE=(0.5-1)^2=0.25
+    assert abs(float(crit(logits, targets)) - 0.25) < 1e-6
+
+
+def test_coral_probs_valid():
+    probs = coral_probs_np(np.array([[2.0, 0.0, -2.0], [-5.0, 5.0, 1.0]]), num_classes=4)
+    assert probs.shape == (2, 4)
+    assert np.all(probs >= 0)
+    assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Data preparation
+# ---------------------------------------------------------------------------
+def test_prepare_sample_dataset(tmp_path):
+    proc = tmp_path / "processed"
+    out_dir = prepare_dataset("sample", processed_dir=proc)
+    assert (out_dir / "train.csv").exists()
+    meta, splits = load_dataset_bundle("sample", processed_dir=proc, auto_prepare=False)
+    assert meta["num_classes"] == 3
+    assert len(meta["class_score_centers"]) == 3
+    assert len(splits["train"]) == 18
+    assert len(splits["val"]) == 6
+    assert len(splits["test"]) == 6
+    assert set(splits["train"]["class_label"].unique()) == {0, 1, 2}
+
+
+# ---------------------------------------------------------------------------
+# Training smoke + predictor + resume
+# ---------------------------------------------------------------------------
+def _run_train(args):
+    rc = train.main(args)
+    assert rc == 0
+
+
+def test_train_baselines(tmp_path):
+    out = tmp_path / "mean_reg"
+    _run_train(["--dataset", "sample", "--model", "mean", "--task", "regression", "--out_dir", str(out)])
+    m = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+    assert "test_metrics" in m and "rmse" in m["test_metrics"]
+    assert (out / "predictions_test.csv").exists()
+
+    out2 = tmp_path / "tfidf_cls"
+    _run_train([
+        "--dataset", "sample", "--model", "tfidf_logreg", "--task", "classification",
+        "--out_dir", str(out2),
+    ])
+    m2 = json.loads((out2 / "metrics.json").read_text(encoding="utf-8"))
+    assert "macro_f1" in m2["test_metrics"]
+    assert (out2 / "baseline_model.joblib").exists()
+
+
+@pytest.mark.parametrize("task", ["regression", "classification", "ordinal"])
+def test_train_bilstm_attn_and_predictor(tmp_path, task):
+    out = tmp_path / f"bilstm_{task}"
+    _run_train([
+        "--dataset", "sample", "--model", "bilstm_attn", "--task", task,
+        "--epochs", "2", "--batch_size", "8", "--out_dir", str(out),
+    ])
+    assert (out / "best_model.pt").exists()
+    assert (out / "model_card.json").exists()
+    assert (out / "_SUCCESS.json").exists()
+    assert (out / "loss_curve.png").exists()
+    assert (out / "history.csv").exists()
+    assert is_run_complete(out)
+    pred_df = pd.read_csv(out / "predictions_test.csv")
+    assert len(pred_df) == 6
+    assert "y_pred_score" in pred_df.columns
+    if task != "regression":
+        assert "prob_0" in pred_df.columns
+
+    predictor = Predictor.load(out / "best_model.pt", device="cpu")
+    res = predictor.predict_texts(["What is 2 + 2? [SEP] 3 [SEP] 4 [SEP] 5 [SEP] 6"])
+    assert len(res) == 1
+    r = res[0]
+    assert 0.0 <= r["score"] <= 1.0
+    assert 0 <= r["level"] < 3
+    assert r["attention"] and len(r["attention"]) > 0
+    if task == "regression":
+        assert r["probs"] is None
+    else:
+        assert len(r["probs"]) == 3
+
+
+def test_completed_run_is_skipped_without_retraining(tmp_path):
+    out = tmp_path / "completed_run"
+    args = [
+        "--dataset", "sample", "--model", "bilstm_attn", "--task", "regression",
+        "--epochs", "1", "--batch_size", "8", "--out_dir", str(out),
+    ]
+    _run_train(args)
+    assert is_run_complete(out) and (out / "_SUCCESS.json").exists()
+    history_before = (out / "history.csv").read_text(encoding="utf-8")
+    mtime_before = (out / "checkpoint.pt").stat().st_mtime_ns
+    # Re-running with --resume must skip the completed run and not modify its artifacts.
+    _run_train(args + ["--resume"])
+    assert (out / "history.csv").read_text(encoding="utf-8") == history_before
+    assert (out / "checkpoint.pt").stat().st_mtime_ns == mtime_before
+    # If output artifacts are incomplete (even with a stale marker), the run is NOT complete.
+    (out / "metrics.json").unlink()
+    assert not is_run_complete(out)
+    (out / "metrics.json").write_text("{}", encoding="utf-8")
+    (out / "_SUCCESS.json").unlink()
+    (out / "model_card.json").unlink()
+    assert not is_run_complete(out)
+
+
+def test_resume_training(tmp_path):
+    out = tmp_path / "resume_run"
+    base_args = [
+        "--dataset", "sample", "--model", "bilstm_attn", "--task", "regression",
+        "--batch_size", "8", "--out_dir", str(out),
+    ]
+    _run_train(base_args + ["--epochs", "1"])
+    assert (out / "checkpoint.pt").exists()
+    # Simulate an interrupted run: metrics/predictions from the finished epoch are removed.
+    (out / "metrics.json").unlink()
+    (out / "predictions_test.csv").unlink()
+    _run_train(base_args + ["--epochs", "2", "--resume"])
+    hist = pd.read_csv(out / "history.csv")
+    assert hist["epoch"].tolist() == [1, 2]
+    assert (out / "metrics.json").exists()
+    assert (out / "_SUCCESS.json").exists()
+    assert is_run_complete(out)
+
+
+def test_run_experiments_transformer_checkpoint_default(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import argparse
+    import run_experiments
+
+    exps = run_experiments.build_experiments(["transformer"])
+    assert len(exps) == 9
+    assert len(run_experiments.build_experiments(["all"])) == 41
+    exp = exps[0]
+    ns = argparse.Namespace(
+        device="cuda", max_samples=None, epochs=None, batch_size=None, force=False,
+        no_transformer_checkpoint=False,
+    )
+    cmd = run_experiments.build_command(exp, ns, tmp_path / "run")
+    assert cmd[1] == "-u"  # unbuffered child output for live training logs
+    assert "--no-save_full_checkpoint" not in cmd
+    ns.no_transformer_checkpoint = True
+    cmd = run_experiments.build_command(exp, ns, tmp_path / "run")
+    assert "--no-save_full_checkpoint" in cmd
+
+
+def test_app_smoke():
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=90)
+    at.run()
+    assert not at.exception
+    # Public pages should also render without exception
+    for page in ["实验看板", "模型与数据", "批量预测"]:
+        at.sidebar.radio[0].set_value(page).run()
+        assert not at.exception
+
+
+@pytest.mark.skipif(os.environ.get("QDP_TEST_TRANSFORMER") != "1", reason="set QDP_TEST_TRANSFORMER=1 to run (uses tiny HF model)")
+def test_transformer_tiny(tmp_path):
+    out = tmp_path / "tiny_transformer"
+    _run_train([
+        "--dataset", "sample", "--model", "transformer", "--task", "regression",
+        "--epochs", "1", "--batch_size", "4", "--max_len", "32",
+        "--encoder_name", "hf-internal-testing/tiny-random-bert",
+        "--out_dir", str(out),
+    ])
+    # Transformer saves a full checkpoint every epoch, but removes the large optimizer
+    # checkpoint once the run is fully completed (saves ~1 GB per run on disk).
+    assert not (out / "checkpoint.pt").exists()
+    assert is_run_complete(out)
+    cfg = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert cfg["monitor"] == "rmse"
+    predictor = Predictor.load(out / "best_model.pt", device="cpu")
+    res = predictor.predict_texts(["What is 2 + 2?"])
+    assert len(res) == 1 and 0.0 <= res[0]["score"] <= 1.0
+    # fp16 autocast path (used on GPU) must be finite too
+    enc = predictor.tokenizer(["What is 2 + 2?"], padding=True, truncation=True, max_length=32, return_tensors="pt")
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.float16):
+        logits16 = predictor.model(enc["input_ids"].long(), attention_mask=enc["attention_mask"].long())
+    assert torch.isfinite(logits16).all()
+
+
+# ---------------------------------------------------------------------------
+# Structured local-run robustness regression tests
+# ---------------------------------------------------------------------------
+def test_tfidf_baseline_truncates_to_max_len(tmp_path):
+    long_text = " ".join(["word"] * 30)
+    assert train._truncate_for_tfidf(long_text, 10).split() == ["word"] * 10
+    assert train._truncate_for_tfidf("", 10) == ""
+    assert train._truncate_for_tfidf("a b c", 0) == "a b c"  # disabled cap
+    out_dir = tmp_path / "tfidf_trunc"
+    _run_train([
+        "--dataset", "sample", "--model", "tfidf_ridge", "--task", "regression",
+        "--max_len", "8", "--out_dir", str(out_dir),
+    ])
+    cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+    assert cfg["max_len"] == 8
+    assert cfg["monitor"] == "rmse"
+    assert is_run_complete(out_dir)
+
+
+def test_resume_val_metrics_match_best_model(tmp_path):
+    """Resuming after training must report the BEST epoch's val metrics, not the last epoch's."""
+    out = tmp_path / "resume_best_metrics"
+    args = [
+        "--dataset", "sample", "--model", "bilstm_attn", "--task", "regression",
+        "--epochs", "1", "--batch_size", "8", "--out_dir", str(out),
+    ]
+    _run_train(args)
+    best_payload = torch.load(out / "best_model.pt", map_location="cpu", weights_only=False)
+    ckpt_path = out / "checkpoint.pt"
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    # New checkpoints store the best epoch's metrics explicitly.
+    assert ckpt.get("best_val_metrics") == best_payload.get("val_metrics")
+    # Simulate a checkpoint whose last-epoch val_metrics are NOT the best epoch's.
+    ckpt["val_metrics"] = {"rmse": 123.456}
+    torch.save(ckpt, ckpt_path)
+    for fname in ["_SUCCESS.json", "metrics.json", "predictions_test.csv", "model_card.json"]:
+        (out / fname).unlink()
+    _run_train(args + ["--resume"])
+    metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["best_epoch"] == int(best_payload["epoch"])
+    assert metrics["val_metrics"] == best_payload["val_metrics"]
+    assert metrics["val_metrics"].get("rmse") != 123.456
+    assert is_run_complete(out)
+
+
+def test_early_stop_resume_does_not_train_extra_epochs(tmp_path, capsys):
+    """If early stopping already ended training, resume must go straight to evaluation."""
+    out = tmp_path / "early_stop_resume"
+    args = [
+        "--dataset", "sample", "--model", "bilstm_attn", "--task", "regression",
+        "--epochs", "4", "--patience", "1", "--lr", "0", "--batch_size", "8",
+        "--out_dir", str(out),
+    ]
+    _run_train(args)
+    hist = pd.read_csv(out / "history.csv")
+    # lr=0 -> weights frozen -> epoch 2 does not improve epoch 1 -> early stop.
+    assert hist["epoch"].tolist() == [1, 2]
+    for fname in ["_SUCCESS.json", "metrics.json", "predictions_test.csv", "model_card.json"]:
+        (out / fname).unlink()
+    capsys.readouterr()
+    _run_train(args + ["--resume"])
+    printed = capsys.readouterr().out
+    assert "already exhausted" in printed
+    hist2 = pd.read_csv(out / "history.csv")
+    assert hist2["epoch"].tolist() == [1, 2]
+    assert (out / "_SUCCESS.json").exists()
+    assert is_run_complete(out)
+
+
+def test_run_experiments_continues_after_failure(tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import run_experiments
+
+    exps = [
+        {"name": "FAILRUN", "dataset": "sample", "model": "mean", "task": "regression",
+         "input_mode": "qo", "seed": 42, "extra": {}},
+        {"name": "OKRUN", "dataset": "sample", "model": "mean", "task": "regression",
+         "input_mode": "qo", "seed": 43, "extra": {}},
+    ]
+    monkeypatch.setattr(run_experiments, "build_experiments", lambda stages: exps)
+    calls = []
+
+    def fake_run(cmd, check=True):
+        calls.append(cmd)
+        if "FAILRUN" in " ".join(cmd):
+            raise subprocess.CalledProcessError(2, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(run_experiments.subprocess, "run", fake_run)
+    rc = run_experiments.main(["--stage", "core", "--output_root", str(tmp_path / "runs")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert len(calls) == 2  # the second run still executed after the first failed
+    assert "done=1" in out and "skipped=0" in out and "failed=1" in out
+    assert "[failed runs] FAILRUN" in out
+    assert (tmp_path / "runs" / "run_log.txt").exists()
+
+
+def test_train_status_smoke(tmp_path, capsys):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import train_status
+
+    runs = tmp_path / "runs"
+    completed = [
+        "dtqdc_mean_regression_qo_seed42",
+        "racepp_bilstm_attn_classification_qoc_seed42",
+    ]
+    for name in completed:
+        d = runs / name
+        d.mkdir(parents=True)
+        (d / "metrics.json").write_text(json.dumps({"dataset": name.split("_")[0]}), encoding="utf-8")
+        (d / "config.json").write_text(json.dumps({}), encoding="utf-8")
+        (d / "model_card.json").write_text(json.dumps({}), encoding="utf-8")
+        (d / "predictions_test.csv").write_text(
+            "id,y_true_label,y_true_class,y_pred_class,y_pred_score\n", encoding="utf-8"
+        )
+        (d / "_SUCCESS.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    inprog = runs / "qdiff_bilstm_attn_classification_q_seed42"
+    inprog.mkdir()
+    (inprog / "checkpoint.pt").write_bytes(b"placeholder")
+
+    rc = train_status.main(["--runs_dir", str(runs)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "completed=2/18" in out
+    assert "in_progress=1" in out
+    assert "qdiff_bilstm_attn_classification_q_seed42" in out
+
+
+def test_build_command_resume_and_flags(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import argparse
+    import run_experiments
+
+    exps = run_experiments.build_experiments(["transformer"])
+    exp = exps[0]
+    run_dir = tmp_path / exp["name"]
+    run_dir.mkdir(parents=True)
+    ns = argparse.Namespace(
+        device="cuda", max_samples=None, epochs=None, batch_size=8, force=False,
+        no_transformer_checkpoint=False, keep_final_checkpoint=True,
+    )
+    # No checkpoint yet -> no --resume
+    cmd = run_experiments.build_command(exp, ns, run_dir)
+    assert "--resume" not in cmd
+    assert "--keep_final_checkpoint" in cmd
+    assert cmd[cmd.index("--batch_size") + 1] == "8"
+    # Existing checkpoint (interrupted run) -> --resume is added automatically
+    (run_dir / "checkpoint.pt").write_bytes(b"x")
+    cmd = run_experiments.build_command(exp, ns, run_dir)
+    assert "--resume" in cmd
+    # --force disables automatic resume so the run restarts cleanly
+    ns.force = True
+    cmd = run_experiments.build_command(exp, ns, run_dir)
+    assert "--resume" not in cmd
+
+
+def test_local_env_and_runner_helpers(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import argparse
+    import local_env
+    import run_local
+
+    info = local_env.gather_env()
+    for key in ["python", "torch", "cuda_available", "gpus", "data", "disk_free_gb"]:
+        assert key in info
+    assert set(info["data"].keys()) == {"dtqdc", "racepp", "qdiff", "sample"}
+    # JSON mode should be parseable and exit 0
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import subprocess
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "local_env.py"), "--json"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT),
+    )
+    assert r.returncode == 0, r.stderr
+    parsed = json.loads(r.stdout)
+    assert "torch" in parsed and "cuda_available" in parsed
+
+    ns = argparse.Namespace(
+        output_root=str(tmp_path / "runs"), device="auto", datasets=["dtqdc"],
+        models=["transformer"], batch_size=8, epochs=None, max_samples=None,
+        force=False, fail_fast=True, keep_final_checkpoint=True,
+        no_transformer_checkpoint=True,
+    )
+    cmd = run_local.build_stage_command(ns, "transformer")
+    assert "--stage" in cmd and cmd[cmd.index("--stage") + 1] == "transformer"
+    assert cmd[cmd.index("--datasets") + 1] == "dtqdc"
+    assert cmd[cmd.index("--models") + 1] == "transformer"
+    assert cmd[cmd.index("--batch_size") + 1] == "8"
+    assert "--keep_final_checkpoint" in cmd and "--no_transformer_checkpoint" in cmd
+    assert "--fail_fast" in cmd

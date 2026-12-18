@@ -1,0 +1,43 @@
+# Normalize text files in the repository; checkout keeps platform-friendly endings.
+* text=auto
+
+# Source / docs / config -> LF
+*.py      text eol=lf
+*.md      text eol=lf
+*.txt     text eol=lf
+*.toml    text eol=lf
+*.cfg     text eol=lf
+*.ini     text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.json    text eol=lf
+*.jsonl   text eol=lf
+*.csv     text eol=lf
+*.sh      text eol=lf
+.gitignore      text eol=lf
+.gitattributes  text eol=lf
+.editorconfig   text eol=lf
+.gitmessage     text eol=lf
+
+# Windows scripts -> CRLF
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+*.ps1     text eol=crlf
+
+# Binary assets
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.ico       binary
+*.pt        binary
+*.pth       binary
+*.bin       binary
+*.safetensors binary
+*.joblib    binary
+*.parquet   binary
+*.zip       binary
+*.gz        binary
+
+# Git hooks (POSIX shell) -> LF
+.githooks/* text eol=lf
