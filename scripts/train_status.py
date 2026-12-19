@@ -1,14 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Read-only progress overview for the local experiment matrix.
+"""Read-only progress overview for the QDP experiment matrix (local or Google Drive).
 
 Usage:
     python scripts/train_status.py
-    python scripts/train_status.py --runs_dir results/runs --verbose
-
-Shows, per stage, how many runs are completed (``_SUCCESS.json`` verified),
-in progress (checkpoint/history exists but final outputs are incomplete) or
-still pending. Safe to run at any time; it only reads/backfills completion
-markers and never trains or deletes anything.
+    python scripts/train_status.py --runs_dir /content/drive/MyDrive/QDP_AI_For_Edu/outputs/runs --verbose
 """
 
 from __future__ import annotations
@@ -16,6 +11,8 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+
+import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -37,8 +34,31 @@ def _classify(run_dir: Path) -> str:
     return "pending"
 
 
+def _progress_detail(run_dir: Path) -> str:
+    hist_path = run_dir / "history.csv"
+    if hist_path.exists():
+        try:
+            df = pd.read_csv(hist_path)
+            if not df.empty:
+                last = df.iloc[-1]
+                ep = int(last.get("epoch", len(df)))
+                parts = [f"epoch={ep}"]
+                for col in ("val_rmse", "val_macro_f1"):
+                    if col in df.columns and pd.notna(last.get(col)):
+                        parts.append(f"{col}={float(last[col]):.4f}")
+                        break
+                if (run_dir / "checkpoint.pt").exists():
+                    parts.append("ckpt=ok")
+                return " (" + ", ".join(parts) + ")"
+        except Exception:
+            pass
+    if (run_dir / "checkpoint.pt").exists():
+        return " (mid-epoch 1 checkpoint saved)"
+    return ""
+
+
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Show local QDP experiment progress.")
+    parser = argparse.ArgumentParser(description="Show QDP experiment progress.")
     parser.add_argument(
         "--runs_dir",
         type=str,
@@ -70,19 +90,18 @@ def main(argv=None) -> int:
                 completed += 1
             elif state == "in_progress":
                 in_progress += 1
-                in_progress_all.append(name)
+                in_progress_all.append((name, _progress_detail(run_dir)))
             else:
                 pending_names.append(name)
         total_completed += completed
         print(
-            f"[stage] {stage:<11} completed={completed}/{len(exps)} "
+            f"[stage] {stage:<22} completed={completed}/{len(exps)} "
             f"in_progress={in_progress} pending={len(pending_names)}"
         )
         if args.verbose and pending_names:
             for name in pending_names:
                 print(f"         pending: {name}")
 
-    # Runs that are not part of the predefined matrix (e.g. custom smoke runs).
     extra_completed = 0
     try:
         known = set(all_names)
@@ -98,9 +117,9 @@ def main(argv=None) -> int:
         f"| in_progress={len(in_progress_all)} | other completed runs in runs_dir={extra_completed}"
     )
     if in_progress_all:
-        print("[status] in-progress runs (will resume from checkpoint on next stage run):")
-        for name in in_progress_all:
-            print(f"         {name}")
+        print("[status] in-progress runs (will auto-resume from checkpoint on next stage run):")
+        for name, detail in in_progress_all:
+            print(f"         {name}{detail}")
     print(
         "[status] next step: run the stage containing any pending/in-progress run "
         "(completed runs are skipped automatically)."

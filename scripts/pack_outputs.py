@@ -29,6 +29,7 @@ ALWAYS_FILES = [
     "model_card.json",
     "history.csv",
     "loss_curve.png",
+    "predictions_val.csv",
     "predictions_test.csv",
     "baseline.json",
     "baseline_model.joblib",
@@ -82,7 +83,7 @@ def main(argv=None) -> int:
                     is_tf = False
                     try:
                         card = json.loads((run_dir / "model_card.json").read_text(encoding="utf-8"))
-                        is_tf = card.get("model") == "transformer"
+                        is_tf = card.get("model") in ("transformer", "qdp_transformer")
                     except Exception:
                         pass
                     if not is_tf:
@@ -96,7 +97,8 @@ def main(argv=None) -> int:
             rdir = Path(args.results_dir)
             for fname in [
                 "summary_all_runs.csv", "summary_mean_std.csv", "summary_table.md",
-                "ensemble_metrics.csv", "ensemble_table.md", "figures_index.csv", "eda_report.md",
+                "summary_unseen.csv", "ensemble_metrics.csv", "cross_ensemble_metrics.csv",
+                "ensemble_table.md", "figures_index.csv", "eda_report.md",
             ]:
                 src = rdir / fname
                 if src.exists():

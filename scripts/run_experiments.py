@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Run the predefined experiment matrix locally (GPU/CPU).
+"""Run the predefined experiment matrix locally or on Colab + Google Drive.
 
-Completed runs (``_SUCCESS.json`` verified) are skipped automatically; incomplete
-runs with a ``checkpoint.pt`` are resumed. Re-running this script is therefore
-safe after an interruption (Ctrl+C, reboot, crash, etc.).
+Completed runs (``_SUCCESS.json`` verified in ``output_root`` or ``backup_root``)
+are skipped automatically; incomplete runs with a ``checkpoint.pt`` are resumed
+(including exact mid-epoch resume). Re-running after a disconnect is safe.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -22,7 +22,14 @@ if str(ROOT) not in sys.path:
 
 from utils import ensure_success_marker, is_run_complete, timestamp  # noqa: E402
 
-STAGES = ["core", "improved", "transformer", "ablation"]
+STAGES = [
+    "core",
+    "improved",
+    "innovative_rnn",
+    "transformer",
+    "innovative_transformer",
+    "ablation",
+]
 SEEDS = [42, 43, 44]
 
 
@@ -32,11 +39,12 @@ def build_experiments(stages: List[str]) -> List[dict]:
         stages = STAGES
     experiments: List[dict] = []
 
-    def add(dataset, model, task, input_mode, seeds, **extra):
+    def add(dataset, model, task, input_mode, seeds, name_suffix="", **extra):
         for seed in seeds:
+            suf = f"_{name_suffix}" if name_suffix else ""
             experiments.append(
                 {
-                    "name": f"{dataset}_{model}_{task}_{input_mode}_seed{seed}",
+                    "name": f"{dataset}_{model}_{task}_{input_mode}{suf}_seed{seed}",
                     "dataset": dataset,
                     "model": model,
                     "task": task,
@@ -47,63 +55,87 @@ def build_experiments(stages: List[str]) -> List[dict]:
             )
 
     if "core" in stages:
-        # DT-QDC: regression 0-1 (native)
         add("dtqdc", "mean", "regression", "qo", [42])
         add("dtqdc", "tfidf_ridge", "regression", "qo", [42])
         add("dtqdc", "bilstm", "regression", "qo", [42])
         add("dtqdc", "bilstm_attn", "regression", "qo", SEEDS)
-        # RACE++: 3-level classification (native task used in core)
+
         add("racepp", "mean", "classification", "qoc", [42])
         add("racepp", "tfidf_logreg", "classification", "qoc", [42])
         add("racepp", "bilstm", "classification", "qoc", [42])
         add("racepp", "bilstm_attn", "classification", "qoc", SEEDS)
-        # QDIFF Science QA: 3-level classification
+
         add("qdiff", "mean", "classification", "q", [42])
         add("qdiff", "tfidf_logreg", "classification", "q", [42])
         add("qdiff", "bilstm", "classification", "q", [42])
         add("qdiff", "bilstm_attn", "classification", "q", SEEDS)
 
     if "improved" in stages:
-        # Ordinal (CORAL) improvement for level datasets; DT-QDC as 5-level ordinal task
         add("dtqdc", "tfidf_logreg", "ordinal", "qo", [42])
         add("dtqdc", "bilstm_attn", "ordinal", "qo", SEEDS)
         add("racepp", "bilstm_attn", "ordinal", "qoc", SEEDS)
         add("qdiff", "bilstm_attn", "ordinal", "q", SEEDS)
 
+    if "innovative_rnn" in stages:
+        add("dtqdc", "ms_attn_net", "regression", "qo", SEEDS)
+        add("dtqdc", "ms_attn_net", "ordinal", "qo", SEEDS)
+        add("racepp", "ms_attn_net", "ordinal", "qoc", SEEDS)
+        add("qdiff", "ms_attn_net", "ordinal", "q", SEEDS)
+
     if "transformer" in stages:
+        add("dtqdc", "transformer", "regression", "qo", [42, 43], encoder="bert-base-chinese")
+        add("dtqdc", "transformer", "ordinal", "qo", [42], encoder="bert-base-chinese")
+        add("racepp", "transformer", "classification", "qoc", [42], encoder="distilbert-base-uncased")
+        add("racepp", "transformer", "ordinal", "qoc", [42, 43], encoder="distilbert-base-uncased")
+        add("qdiff", "transformer", "classification", "q", [42, 43], encoder="distilbert-base-uncased")
+        add("qdiff", "transformer", "ordinal", "q", [42], encoder="distilbert-base-uncased")
+
+    if "innovative_transformer" in stages:
         add(
-            "dtqdc", "transformer", "regression", "qo", [42, 43],
-            encoder="bert-base-chinese",
+            "dtqdc", "qdp_transformer", "regression", "qo", SEEDS,
+            encoder="hfl/chinese-roberta-wwm-ext", max_len=160,
         )
         add(
-            "dtqdc", "transformer", "ordinal", "qo", [42],
-            encoder="bert-base-chinese",
+            "dtqdc", "qdp_transformer", "ordinal", "qo", [42, 43],
+            encoder="hfl/chinese-roberta-wwm-ext", max_len=160,
         )
         add(
-            "racepp", "transformer", "classification", "qoc", [42],
-            encoder="distilbert-base-uncased",
+            "racepp", "qdp_transformer", "ordinal", "qoc", SEEDS,
+            encoder="microsoft/deberta-v3-base", max_len=320, batch_size=8, grad_accum_steps=2,
         )
         add(
-            "racepp", "transformer", "ordinal", "qoc", [42, 43],
-            encoder="distilbert-base-uncased",
+            "racepp", "qdp_transformer", "classification", "qoc", [42],
+            encoder="microsoft/deberta-v3-base", max_len=320, batch_size=8, grad_accum_steps=2,
         )
         add(
-            "qdiff", "transformer", "classification", "q", [42, 43],
-            encoder="distilbert-base-uncased",
+            "qdiff", "qdp_transformer", "ordinal", "q", [42, 43],
+            encoder="microsoft/deberta-v3-base", max_len=128,
         )
         add(
-            "qdiff", "transformer", "ordinal", "q", [42],
-            encoder="distilbert-base-uncased",
+            "qdiff", "qdp_transformer", "classification", "q", [42],
+            encoder="microsoft/deberta-v3-base", max_len=128,
         )
 
     if "ablation" in stages:
-        # Input-mode ablations (unigram baseline is in core/improved)
+        # Input-mode ablations
         add("dtqdc", "bilstm_attn", "regression", "q", [42])
         add("racepp", "bilstm_attn", "ordinal", "q", [42])
         add("racepp", "bilstm_attn", "ordinal", "qo", [42])
         add("qdiff", "bilstm_attn", "classification", "qc", [42])
+        # Innovation component ablations
+        add(
+            "dtqdc", "ms_attn_net", "regression", "qo", [42],
+            name_suffix="nopsych", extra_args=["--no-use_psych_features"],
+        )
+        add(
+            "dtqdc", "ms_attn_net", "regression", "qo", [42],
+            name_suffix="nomtl", extra_args=["--rank_loss_weight", "0", "--aux_ordinal_weight", "0"],
+        )
+        add(
+            "racepp", "ms_attn_net", "ordinal", "qoc", [42],
+            name_suffix="nopsych", extra_args=["--no-use_psych_features"],
+        )
 
-    # De-duplicate while keeping order
     seen = set()
     unique = []
     for exp in experiments:
@@ -114,7 +146,6 @@ def build_experiments(stages: List[str]) -> List[dict]:
 
 
 def main(argv=None) -> int:
-    # Make progress visible live (stdout is block-buffered when piped otherwise).
     try:
         sys.stdout.reconfigure(line_buffering=True)
         sys.stderr.reconfigure(line_buffering=True)
@@ -129,10 +160,13 @@ def main(argv=None) -> int:
     parser.add_argument("--datasets", nargs="+", default=None, choices=["dtqdc", "racepp", "qdiff"])
     parser.add_argument("--models", nargs="+", default=None)
     parser.add_argument("--output_root", type=str, default=str(ROOT / "results" / "runs"))
+    parser.add_argument("--backup_root", type=str, default=None, help="Optional Google Drive backup root for runs.")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--max_samples", type=int, default=None, help="Passed to train.py for smoke runs.")
     parser.add_argument("--epochs", type=int, default=None, help="Override epochs for every run (smoke).")
-    parser.add_argument("--batch_size", type=int, default=None, help="Override batch size for every run (e.g. 8 if GPU OOM).")
+    parser.add_argument("--batch_size", type=int, default=None, help="Override batch size for every run.")
+    parser.add_argument("--amp_dtype", type=str, default="auto", choices=["auto", "fp16", "bf16", "fp32"])
+    parser.add_argument("--save_every_minutes", type=float, default=10.0)
     parser.add_argument("--dry_run", action="store_true", help="Print commands without running.")
     parser.add_argument("--list", action="store_true", help="List runs and exit.")
     parser.add_argument("--force", action="store_true", help="Re-run completed runs (overwrite outputs).")
@@ -142,19 +176,18 @@ def main(argv=None) -> int:
     )
     parser.add_argument(
         "--no_transformer_checkpoint", action="store_true",
-        help="Disable per-epoch full checkpoint for transformer runs (NOT recommended: disconnects will restart the run).",
+        help="Disable per-epoch full checkpoint for transformer runs (NOT recommended).",
     )
     parser.add_argument(
         "--keep_final_checkpoint", action="store_true",
-        help="Keep the large optimizer checkpoint.pt of completed Transformer runs (default: removed after _SUCCESS.json to save disk space).",
+        help="Keep optimizer checkpoint.pt of completed Transformer runs (default: removed after _SUCCESS.json).",
     )
     args = parser.parse_args(argv)
 
     if (args.max_samples or args.epochs) and not args.dry_run:
         print(
             "[warn] --max_samples / --epochs overrides are intended for smoke tests: "
-            "these runs will be written and marked complete with the overridden settings. "
-            "Use a separate --output_root (or delete those run directories) before the real experiments."
+            "these runs will be written and marked complete with the overridden settings."
         )
 
     stages = STAGES if "all" in args.stage else list(dict.fromkeys(args.stage))
@@ -168,7 +201,8 @@ def main(argv=None) -> int:
         if not experiments:
             print("[info] no experiments match the filters.")
         for i, exp in enumerate(experiments, 1):
-            cmd = build_command(exp, args, Path(args.output_root) / exp["name"])
+            b_dir = (Path(args.backup_root) / exp["name"]) if args.backup_root else None
+            cmd = build_command(exp, args, Path(args.output_root) / exp["name"], backup_dir=b_dir)
             print(f"{i:02d}. {exp['name']}")
             if args.dry_run:
                 print("    " + " ".join(cmd))
@@ -178,21 +212,30 @@ def main(argv=None) -> int:
 
     output_root = Path(args.output_root)
     output_root.mkdir(parents=True, exist_ok=True)
+    backup_root = Path(args.backup_root) if args.backup_root else None
+    if backup_root:
+        backup_root.mkdir(parents=True, exist_ok=True)
     log_path = output_root / "run_log.txt"
     total = len(experiments)
     done = skipped = failed = 0
     failed_runs: List[str] = []
-    print(f"[plan] {total} experiments, stages={stages}, output_root={output_root}")
+    print(f"[plan] {total} experiments, stages={stages}, output_root={output_root}, backup_root={backup_root}")
 
     for i, exp in enumerate(experiments, 1):
         out_dir = output_root / exp["name"]
-        if is_run_complete(out_dir) and not args.force:
-            if not (out_dir / "_SUCCESS.json").exists():
+        b_dir = (backup_root / exp["name"]) if backup_root else None
+        local_done = is_run_complete(out_dir)
+        backup_done = bool(b_dir and is_run_complete(b_dir))
+        if (local_done or backup_done) and not args.force:
+            if local_done and not (out_dir / "_SUCCESS.json").exists():
                 ensure_success_marker(out_dir)
-            print(f"[{i}/{total}] SKIP (completed) {exp['name']}")
+            if backup_done and b_dir is not None and not (b_dir / "_SUCCESS.json").exists():
+                ensure_success_marker(b_dir)
+            where = "backup+local" if (local_done and backup_done) else ("backup" if backup_done else "local")
+            print(f"[{i}/{total}] SKIP (completed: {where}) {exp['name']}")
             skipped += 1
             continue
-        cmd = build_command(exp, args, out_dir)
+        cmd = build_command(exp, args, out_dir, backup_dir=b_dir)
         print(f"\n===== [{i}/{total}] {exp['name']} =====")
         print("$ " + " ".join(cmd))
         sys.stdout.flush()
@@ -207,19 +250,19 @@ def main(argv=None) -> int:
             status = f"FAIL({e.returncode})"
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(f"[{timestamp()}] {status} {exp['name']}\n")
-            print(f"[error] run failed: {exp['name']}. Completed runs are skipped on retry; fix the error and re-run this stage.")
+            print(f"[error] run failed: {exp['name']}. Completed runs are skipped on retry; fix and re-run this stage.")
             if args.fail_fast:
                 print("[error] --fail_fast: stopping the remaining runs.")
                 break
-            # Keep going: a single failed run (e.g. transient HF download error or
-            # OOM) must not block the other experiments in a long local stage.
             continue
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"[{timestamp()}] {status} {exp['name']} ({time.time() - t0:.1f}s)\n")
+
     completed_now = 0
+    check_root = backup_root if backup_root else output_root
     try:
         seen_dirs = set()
-        for metrics_path in output_root.rglob("metrics.json"):
+        for metrics_path in check_root.rglob("metrics.json"):
             run_dir = metrics_path.parent
             if run_dir in seen_dirs:
                 continue
@@ -231,11 +274,11 @@ def main(argv=None) -> int:
     if failed_runs:
         print("[failed runs] " + ", ".join(failed_runs))
         print("[hint] Re-run the same stage later: completed runs are skipped, failed/interrupted runs resume automatically.")
-    print(f"\n[summary] done={done} skipped={skipped} failed={failed} total={total} | completed runs in output_root: {completed_now}")
+    print(f"\n[summary] done={done} skipped={skipped} failed={failed} total={total} | completed runs in {check_root}: {completed_now}")
     return 1 if failed else 0
 
 
-def build_command(exp: dict, args, out_dir: Path) -> List[str]:
+def build_command(exp: dict, args, out_dir: Path, backup_dir: Optional[Path] = None) -> List[str]:
     cmd = [
         sys.executable,
         "-u",
@@ -248,21 +291,43 @@ def build_command(exp: dict, args, out_dir: Path) -> List[str]:
         "--out_dir", str(out_dir),
         "--device", args.device,
     ]
-    encoder = exp["extra"].get("encoder")
-    if encoder:
-        cmd += ["--encoder_name", encoder]
-    if exp["model"] == "transformer" and getattr(args, "no_transformer_checkpoint", False):
+    extra = exp.get("extra") or {}
+    if extra.get("encoder"):
+        cmd += ["--encoder_name", extra["encoder"]]
+    if extra.get("max_len"):
+        cmd += ["--max_len", str(extra["max_len"])]
+    if extra.get("grad_accum_steps"):
+        cmd += ["--grad_accum_steps", str(extra["grad_accum_steps"])]
+
+    eff_batch = getattr(args, "batch_size", None) or extra.get("batch_size")
+    if eff_batch:
+        cmd += ["--batch_size", str(eff_batch)]
+
+    if getattr(args, "amp_dtype", None) and args.amp_dtype != "auto":
+        cmd += ["--amp_dtype", args.amp_dtype]
+    if getattr(args, "save_every_minutes", None) is not None:
+        cmd += ["--save_every_minutes", str(args.save_every_minutes)]
+
+    if backup_dir is not None:
+        cmd += ["--backup_dir", str(backup_dir)]
+
+    is_tf = exp["model"] in ("transformer", "qdp_transformer")
+    if is_tf and getattr(args, "no_transformer_checkpoint", False):
         cmd += ["--no-save_full_checkpoint"]
-    if exp["model"] == "transformer" and getattr(args, "keep_final_checkpoint", False):
+    if is_tf and getattr(args, "keep_final_checkpoint", False):
         cmd += ["--keep_final_checkpoint"]
-    if args.max_samples:
+    if getattr(args, "max_samples", None):
         cmd += ["--max_samples", str(args.max_samples)]
-    if args.epochs:
+    if getattr(args, "epochs", None):
         cmd += ["--epochs", str(args.epochs)]
-    if getattr(args, "batch_size", None):
-        cmd += ["--batch_size", str(args.batch_size)]
-    # Resume incomplete runs automatically unless --force
-    if (out_dir / "checkpoint.pt").exists() and not args.force:
+
+    if extra.get("extra_args"):
+        cmd += list(extra["extra_args"])
+
+    has_ckpt = (out_dir / "checkpoint.pt").exists() or (
+        backup_dir is not None and (backup_dir / "checkpoint.pt").exists()
+    )
+    if has_ckpt and not getattr(args, "force", False):
         cmd += ["--resume"]
     return cmd
 

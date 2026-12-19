@@ -1,0 +1,16 @@
+# Google Colab dependencies (intentionally omits torch/torchvision/torchaudio
+# so Colab's preinstalled CUDA-enabled PyTorch is preserved without conflicts).
+transformers>=4.44.0
+sentencepiece>=0.1.99
+protobuf>=3.20.0
+accelerate>=0.30.0
+safetensors>=0.4.0
+pyarrow>=14.0.0
+scikit-learn>=1.3.0
+scipy>=1.11.0
+pandas>=2.0.0
+numpy>=1.24.0
+matplotlib>=3.7.0
+joblib>=1.3.0
+requests>=2.31.0
+tqdm>=4.66.0

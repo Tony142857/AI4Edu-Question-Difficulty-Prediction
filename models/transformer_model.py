@@ -18,10 +18,19 @@ def get_tokenizer(encoder_name: str):
     """Load a tokenizer, preferring the local cache (works offline after restore)."""
     from transformers import AutoTokenizer
 
-    try:
-        return AutoTokenizer.from_pretrained(encoder_name, local_files_only=True)
-    except Exception:
-        return AutoTokenizer.from_pretrained(encoder_name)
+    for use_fast in (True, False):
+        try:
+            return AutoTokenizer.from_pretrained(
+                encoder_name, local_files_only=True, use_fast=use_fast
+            )
+        except Exception:
+            pass
+    for use_fast in (True, False):
+        try:
+            return AutoTokenizer.from_pretrained(encoder_name, use_fast=use_fast)
+        except Exception as e:
+            last_err = e
+    raise last_err
 
 
 class TransformerModel(nn.Module):

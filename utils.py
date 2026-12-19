@@ -12,6 +12,7 @@ import math
 import os
 import random
 import re
+import shutil
 import time
 import warnings
 from collections import Counter
@@ -125,9 +126,15 @@ def tfidf_analyzer(text: str) -> List[str]:
     return feats
 
 
-def collate_lstm(batch: List[Tuple[List[int], float]]):
-    """Pad variable-length id sequences for Bi-LSTM models."""
-    ids_list, labels = zip(*batch)
+def collate_lstm(batch):
+    """Pad variable-length id sequences for RNN / MultiScaleAttnNet models.
+
+    Supports 2-tuples ``(ids, label)``, 3-tuples ``(ids, label, features)``,
+    and 4-tuples ``(ids, label, features, aux_label)``.
+    """
+    first = batch[0]
+    ids_list = [b[0] for b in batch]
+    labels = [b[1] for b in batch]
     lengths = [len(x) for x in ids_list]
     max_len = max(lengths) if lengths else 1
     input_ids = torch.full((len(ids_list), max_len), PAD_ID, dtype=torch.long)
@@ -135,12 +142,18 @@ def collate_lstm(batch: List[Tuple[List[int], float]]):
         if ids:
             input_ids[i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
     attention_mask = input_ids.ne(PAD_ID)
-    return {
+    out = {
         "input_ids": input_ids,
         "attention_mask": attention_mask,
         "lengths": torch.tensor(lengths, dtype=torch.long),
         "labels": torch.tensor(labels, dtype=torch.float32),
     }
+    if len(first) >= 3 and first[2] is not None:
+        feats = np.stack([np.asarray(b[2], dtype=np.float32) for b in batch], axis=0)
+        out["features"] = torch.from_numpy(feats)
+    if len(first) >= 4 and first[3] is not None:
+        out["aux_labels"] = torch.tensor([b[3] for b in batch], dtype=torch.long)
+    return out
 
 
 def compute_class_weights(y: Sequence[int], num_classes: int) -> torch.Tensor:
@@ -298,6 +311,12 @@ def _atomic_write(path, writer, retries: int = 3) -> None:
             writer(tmp)
             if not tmp.exists():
                 raise IOError(f"writer did not create temp file {tmp}")
+            try:
+                with open(tmp, "r+b") as fh:
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except Exception:
+                pass
             os.replace(tmp, p)
             # Remove temp leftovers from previous interrupted writers (never the final file).
             for old in p.parent.glob(f".{p.name}.*.tmp"):
@@ -332,6 +351,14 @@ def atomic_joblib_dump(obj, path, retries: int = 3) -> None:
     import joblib
 
     _atomic_write(path, lambda tmp: joblib.dump(obj, tmp), retries=retries)
+
+
+def atomic_copy_file(src, dst, retries: int = 3) -> None:
+    """Copy a file to ``dst`` atomically via a sibling temp file + os.replace."""
+    src_path = Path(src)
+    if not src_path.exists():
+        return
+    _atomic_write(dst, lambda tmp: shutil.copy2(src_path, tmp), retries=retries)
 
 
 def write_json(obj, path) -> None:
@@ -431,6 +458,28 @@ def make_linear_scheduler(optimizer, total_steps: int, warmup_ratio: float = 0.1
         remaining = max(1, total_steps - warmup_steps)
         progress = float(current_step - warmup_steps) / float(remaining)
         return max(0.0, 1.0 - progress)
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def make_cosine_scheduler(
+    optimizer,
+    total_steps: int,
+    warmup_ratio: float = 0.1,
+    min_lr_ratio: float = 0.05,
+):
+    """Linear warmup + cosine annealing decay LambdaLR."""
+    total_steps = max(1, int(total_steps))
+    warmup_steps = max(1, int(total_steps * warmup_ratio))
+    min_ratio = float(min_lr_ratio)
+
+    def lr_lambda(current_step: int):
+        if current_step < warmup_steps:
+            return float(current_step + 1) / float(warmup_steps)
+        remaining = max(1, total_steps - warmup_steps)
+        progress = min(1.0, max(0.0, float(current_step - warmup_steps) / float(remaining)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 

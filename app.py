@@ -21,6 +21,7 @@ import utils  # noqa: F401
 from utils import ROOT, read_json, write_json
 from data_pipeline import DATASETS, build_input_text, get_dataset_config
 from inference import Predictor, list_model_cards
+from models.features import FEATURE_LABELS_ZH
 
 MODEL_ZH = {
     "mean": "均值/多数类基线",
@@ -28,7 +29,9 @@ MODEL_ZH = {
     "tfidf_logreg": "TF-IDF + LogisticRegression",
     "bilstm": "Bi-LSTM",
     "bilstm_attn": "Bi-LSTM + Attention",
+    "ms_attn_net": "MS-AttnNet（多尺度CNN+BiLSTM+心理测量融合）",
     "transformer": "Transformer 微调",
+    "qdp_transformer": "QDP-Transformer（多层池化+心理测量融合+LLRD）",
 }
 TASK_ZH = {"regression": "回归 0–1", "classification": "分类", "ordinal": "有序分类（CORAL）"}
 INPUT_MODE_ZH = {
@@ -54,7 +57,7 @@ def _discover_models() -> List[dict]:
         for c in list_model_cards(base):
             if not c.get("loadable_in_app", False):
                 continue
-            if c.get("model") not in ("bilstm", "bilstm_attn", "transformer"):
+            if c.get("model") not in ("bilstm", "bilstm_attn", "ms_attn_net", "transformer", "qdp_transformer"):
                 continue
             cards.append(c)
     # de-duplicate by artifact path
@@ -164,7 +167,8 @@ def _show_prediction_result(res: dict, predictor: Predictor, card: dict) -> None
 
     if res.get("attention"):
         att = res["attention"]
-        st.subheader("注意力可视化（Bi-LSTM + Attention）")
+        attn_title = MODEL_ZH.get(predictor.model_name, predictor.model_name)
+        st.subheader(f"注意力可视化（{attn_title}）")
         st.markdown(
             "<div style='line-height:2.0'>" + _highlight_tokens(att) + "</div>",
             unsafe_allow_html=True,
@@ -180,7 +184,21 @@ def _show_prediction_result(res: dict, predictor: Predictor, card: dict) -> None
         st.bar_chart(tdf.set_index("词元"), height=240)
         st.caption("注意力权重反映模型在本次预测中更关注的词元，不等同于因果解释。")
     elif predictor.model_name == "transformer":
-        st.caption("Transformer 模型暂不展示 token 注意力；可参考分类概率/难度分。")
+        st.caption("基础 Transformer 模型暂不展示 token 注意力；可选择 QDP-Transformer 或 Bi-LSTM+Attention。")
+
+    if res.get("psych_features"):
+        pf = res["psych_features"]
+        with st.expander("查看题目多维语言学与心理测量复杂度特征"):
+            c_cols = st.columns(4)
+            c_cols[0].metric("词汇丰富度 (TTR)", f"{pf.get('q_ttr', 0.0):.3f}")
+            c_cols[1].metric("字符信息熵", f"{pf.get('q_char_entropy', 0.0):.2f}")
+            c_cols[2].metric("否定/陷阱线索", "有" if pf.get("q_negation_flag", 0.0) > 0 else "无")
+            c_cols[3].metric("干扰项最高相似度", f"{pf.get('opt_pairwise_jaccard_max', 0.0):.3f}")
+            feat_rows = [
+                {"特征键": k, "特征含义": FEATURE_LABELS_ZH.get(k, k), "数值": round(float(v), 4)}
+                for k, v in pf.items()
+            ]
+            st.dataframe(pd.DataFrame(feat_rows), width="stretch")
 
 
 def _model_selector(cards: List[dict]) -> Optional[dict]:
@@ -254,7 +272,7 @@ def page_single(cards: List[dict], selected: Optional[dict]) -> None:
         text = build_input_text(question, options_text, context_text, mode)
         with st.spinner("正在推理..."):
             try:
-                results = predictor.predict_texts([text])
+                results = predictor.predict_components([question], [options_text], [context_text])
             except Exception as e:
                 st.error(f"推理失败：{e}")
                 return
@@ -324,7 +342,7 @@ def page_batch(cards: List[dict], selected: Optional[dict]) -> None:
         texts = [build_input_text(q, o, c, mode) for q, o, c in zip(questions, options, contexts)]
         with st.spinner(f"正在批量推理 {len(texts)} 条..."):
             try:
-                preds = predictor.predict_texts(texts, batch_size=32)
+                preds = predictor.predict_components(questions, options, contexts, batch_size=32)
             except Exception as e:
                 st.error(f"批量推理失败：{e}")
                 return
@@ -417,9 +435,19 @@ def page_dashboard() -> None:
             st.dataframe(pd.DataFrame(display_rows), width="stretch")
             ens_csv = ROOT / "results" / "ensemble_metrics.csv"
             if ens_csv.exists():
-                with st.expander("查看 Seed 集成结果"):
+                with st.expander("查看同模型 Seed 集成结果"):
                     ens = pd.read_csv(ens_csv)
                     st.dataframe(ens, width="stretch")
+            cross_csv = ROOT / "results" / "cross_ensemble_metrics.csv"
+            if cross_csv.exists():
+                with st.expander("查看跨架构 Stacking 集成结果（验证集寻优 + 测试集评估）"):
+                    cross = pd.read_csv(cross_csv)
+                    st.dataframe(cross, width="stretch")
+            unseen_csv = ROOT / "results" / "summary_unseen.csv"
+            if unseen_csv.exists():
+                with st.expander("查看严格未见过样本（Unseen Test）泛化指标"):
+                    unseen_df = pd.read_csv(unseen_csv)
+                    st.dataframe(unseen_df, width="stretch")
         except Exception as e:
             st.warning(f"读取汇总表失败：{e}")
     elif not runs_df.empty:
@@ -429,13 +457,13 @@ def page_dashboard() -> None:
         st.subheader("本地演示模型指标（saved_models/，单 seed）")
         st.dataframe(local_df.drop(columns=["_dir"]), width="stretch")
         st.info(
-            "正式多 seed / 全量实验结果待本地实验完成后展示："
-            "运行 `python scripts/run_local.py --stage all` 后执行 `python scripts/build_results.py --update_readme`。"
+            "正式多 seed / 全量实验推荐使用 Google Colab GPU 训练（详见 `docs/COLAB_TRAIN_GUIDE.md`），"
+            "下载训练产物后运行 `python scripts/build_results.py --update_readme` 自动更新看板与 README。"
         )
     else:
         st.info(
-            "暂无实验结果。请参考 README 的“本地 GPU/CPU 训练流程”章节运行实验：\n\n"
-            "`python scripts/run_local.py --stage all --finalize`"
+            "暂无实验结果。请参考 `docs/COLAB_TRAIN_GUIDE.md` 在 Colab 训练后导入结果，"
+            "或在本地运行 `python scripts/run_local.py --stage all --finalize`。"
         )
 
     st.subheader("Loss 曲线")
@@ -493,10 +521,14 @@ def page_info() -> None:
 - **TF-IDF + Ridge / LogisticRegression**：传统机器学习基线（对应参考仓库 TMLA 思路）。
 - **Bi-LSTM / Bi-LSTM + Attention**：核心复现模型。Bi-LSTM 编码题干+选项+上下文，
   masked additive attention 聚合词元表示，再与平均/最大池化拼接后经 MLP 输出。
-- **CORAL 有序分类**：把 K 级标签分解为 K−1 个累计二分类边界，保留等级顺序信息。
-- **Transformer 微调**：中文使用 `bert-base-chinese`，英文使用 `distilbert-base-uncased`（可配置），
-  取 token 表示的 masked mean pooling 后接任务头。
-- **Seed 集成**：同一配置多个随机种子预测平均（回归平均分数，分类/有序平均概率后取 argmax）。
+- **MS-AttnNet（创新轻量网络）**：多尺度 1D-CNN（2/3/5-gram）与 Packed Bi-LSTM 门控融合 + 4 头注意力池化
+  + 26 维教育心理测量/语言学特征门控融合 + Multi-Sample Dropout。
+- **CORAL / OrderedLogit 有序分类（改进）**：`OrderedLogitHead` 参数化严格递增阈值并结合 Balanced DRPS 损失，
+  保证累积边界概率单调一致并缓解稀有难度档位不均衡。
+- **Transformer / QDP-Transformer（旗舰创新）**：在标准 BERT/DistilBERT 微调基础上，引入
+  `hfl/chinese-roberta-wwm-ext`（中文）与 `microsoft/deberta-v3-base`（英文）、加权多层池化、
+  token 注意力池化、心理测量特征门控融合、多任务排序+辅助有序损失以及分层学习率衰减（LLRD）。
+- **Seed 集成 & 跨架构 Stacking**：同配置多种子预测平均；以及基于验证集最优非负权重的多模型家族协同融合。
 
 ### 评价指标
 - 回归（0–1）：RMSE、MAE、Pearson、Spearman、R²；并可将预测映射到等级报告 Level-Acc/Macro-F1/QWK。

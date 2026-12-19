@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Ordinal regression helpers (CORAL-style cumulative binary decomposition)."""
+"""Ordinal regression & ranking losses (CORAL, OrderedLogit, Balanced DRPS, Multi-Task Rank Loss)."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 def coral_targets(labels: torch.Tensor, num_classes: int) -> torch.Tensor:
@@ -28,7 +29,168 @@ class CoralLoss(nn.Module):
 
     def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         targets = coral_targets(labels, self.num_classes).to(logits.device)
-        return self.bce(logits, targets)
+        return self.bce(logits.float(), targets)
+
+
+def compute_ordinal_pos_weights(labels: Sequence[int], num_classes: int, max_weight: float = 4.0) -> torch.Tensor:
+    """Compute per-boundary positive class weights ``(neg / pos)`` clamped to ``[0.5, max_weight]``."""
+    arr = np.asarray(list(labels), dtype=np.int64)
+    k_minus_1 = max(1, int(num_classes) - 1)
+    if arr.size == 0:
+        return torch.ones(k_minus_1, dtype=torch.float32)
+    weights = []
+    for j in range(k_minus_1):
+        pos = float(np.sum(arr > j))
+        neg = float(np.sum(arr <= j))
+        if pos <= 0 or neg <= 0:
+            w = 1.0
+        else:
+            w = float(np.clip(neg / pos, 0.5, max_weight))
+        weights.append(w)
+    return torch.tensor(weights, dtype=torch.float32)
+
+
+class OrderedLogitHead(nn.Module):
+    """Rank-consistent ordinal head with strictly increasing learnable cutpoints.
+
+    Guarantees ``logit_0 >= logit_1 >= ... >= logit_{K-2}`` so cumulative
+    probabilities ``P(y > j) = sigmoid(s(x) - tau_j)`` are strictly monotonic.
+    Also incorporates Multi-Sample Dropout (MSD) for stronger generalization.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        num_classes: int,
+        dropout: float = 0.2,
+        num_msd: int = 5,
+    ):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.num_classes = int(num_classes)
+        self.num_boundaries = max(1, self.num_classes - 1)
+        self.num_msd = max(1, int(num_msd))
+
+        self.dropouts = nn.ModuleList([nn.Dropout(dropout) for _ in range(self.num_msd)])
+        self.proj = nn.Linear(self.in_dim, 1, bias=False)
+        nn.init.xavier_uniform_(self.proj.weight)
+
+        # Parameterize strictly ordered cutpoints: tau_0 = first_cutpoint,
+        # tau_j = tau_{j-1} + softplus(delta_{j-1}) + 1e-4
+        init_first = -0.5 * max(0, self.num_boundaries - 1)
+        self.first_cutpoint = nn.Parameter(torch.tensor(float(init_first), dtype=torch.float32))
+        if self.num_boundaries > 1:
+            self.cutpoint_deltas = nn.Parameter(torch.zeros(self.num_boundaries - 1, dtype=torch.float32))
+        else:
+            self.register_parameter("cutpoint_deltas", None)
+
+    def get_cutpoints(self) -> torch.Tensor:
+        tau0 = self.first_cutpoint.view(1)
+        if self.cutpoint_deltas is None:
+            return tau0
+        deltas = F.softplus(self.cutpoint_deltas) + 1e-4
+        rest = tau0 + torch.cumsum(deltas, dim=0)
+        return torch.cat([tau0, rest], dim=0)
+
+    def forward(self, feat: torch.Tensor) -> torch.Tensor:
+        if self.training and self.num_msd > 1:
+            scores = sum(self.proj(dp(feat)) for dp in self.dropouts) / float(self.num_msd)
+        else:
+            scores = self.proj(feat)
+        cutpoints = self.get_cutpoints().to(device=scores.device, dtype=scores.dtype)
+        return scores - cutpoints.unsqueeze(0)
+
+
+class BalancedOrdinalLoss(nn.Module):
+    """Balanced cumulative BCE + Soft Discrete Ranked Probability Score (DRPS).
+
+    Inspired by Balanced DRPS / OrderedLogitNN (Thuy et al., 2025): penalizes
+    distant ordinal errors quadratically while balancing rare boundary levels.
+    """
+
+    def __init__(
+        self,
+        num_classes: int,
+        pos_weight: Optional[torch.Tensor] = None,
+        drps_weight: float = 0.3,
+    ):
+        super().__init__()
+        self.num_classes = int(num_classes)
+        self.drps_weight = float(drps_weight)
+        if pos_weight is not None:
+            self.register_buffer("pos_weight", pos_weight.float().clone())
+        else:
+            self.register_buffer("pos_weight", None)
+
+    def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        logits_f = logits.float()
+        targets = coral_targets(labels, self.num_classes).to(logits_f.device)
+        pw = self.pos_weight.to(logits_f.device) if self.pos_weight is not None else None
+        bce = F.binary_cross_entropy_with_logits(logits_f, targets, pos_weight=pw)
+        if self.drps_weight <= 0.0:
+            return bce
+        probs = torch.sigmoid(logits_f)
+        drps = F.mse_loss(probs, targets)
+        return bce + self.drps_weight * drps
+
+
+class DifficultyRegressionLoss(nn.Module):
+    """Composite calibrated regression + differentiable Pearson & Pairwise Ranking loss."""
+
+    def __init__(
+        self,
+        reg_loss: str = "mse",
+        rank_loss_weight: float = 0.25,
+        pair_margin: float = 0.03,
+    ):
+        super().__init__()
+        self.reg_loss = reg_loss
+        self.rank_loss_weight = float(rank_loss_weight)
+        self.pair_margin = float(pair_margin)
+        if reg_loss == "mse":
+            self.point_loss = nn.MSELoss()
+        elif reg_loss == "huber":
+            self.point_loss = nn.SmoothL1Loss(beta=0.08)
+        elif reg_loss == "bce":
+            self.point_loss = nn.BCEWithLogitsLoss()
+        else:
+            raise ValueError(f"Unsupported reg_loss: {reg_loss}")
+
+    def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        logits_f = logits.view(-1).float()
+        y = targets.view(-1).float()
+        preds = torch.sigmoid(logits_f)
+        if self.reg_loss == "bce":
+            base = self.point_loss(logits_f, y)
+        else:
+            base = self.point_loss(preds, y)
+
+        if self.rank_loss_weight <= 0.0 or y.numel() < 3:
+            return base
+
+        # Differentiable Pearson correlation loss
+        y_centered = y - y.mean()
+        p_centered = preds - preds.mean()
+        y_var = torch.sum(y_centered * y_centered)
+        p_var = torch.sum(p_centered * p_centered)
+        if float(y_var.detach()) > 1e-8 and float(p_var.detach()) > 1e-8:
+            corr = torch.sum(y_centered * p_centered) / torch.sqrt(y_var * p_var + 1e-8)
+            pearson_loss = 1.0 - corr.clamp(-1.0, 1.0)
+        else:
+            pearson_loss = logits_f.new_tensor(0.0)
+
+        # Pairwise ordering loss on pairs with non-trivial target difference
+        dy = y.unsqueeze(1) - y.unsqueeze(0)
+        dp = preds.unsqueeze(1) - preds.unsqueeze(0)
+        valid = dy > self.pair_margin
+        if bool(valid.any()):
+            pair_loss = F.smooth_l1_loss(dp[valid], dy[valid], beta=0.05) + 0.5 * F.relu(
+                0.5 * self.pair_margin - dp[valid]
+            ).mean()
+        else:
+            pair_loss = logits_f.new_tensor(0.0)
+
+        return base + self.rank_loss_weight * (0.5 * pearson_loss + 0.5 * pair_loss)
 
 
 def coral_predict(logits: torch.Tensor) -> torch.Tensor:
@@ -40,9 +202,9 @@ def coral_predict(logits: torch.Tensor) -> torch.Tensor:
 def coral_probs_from_boundary(boundary) -> np.ndarray:
     """Derive class probabilities from cumulative boundary probabilities.
 
-    ``boundary`` has shape (N, K-1) with entries P(y > k).  Values are made
+    ``boundary`` has shape (N, K-1) with entries P(y > k). Values are made
     non-increasing via cumulative minimum, differenced into class probabilities
-    and renormalized.  Accepts a torch tensor or any array-like object.
+    and renormalized. Accepts a torch tensor or any array-like object.
     """
     if isinstance(boundary, torch.Tensor):
         cum = boundary.detach().cpu().numpy()
@@ -73,11 +235,7 @@ def coral_probs_from_boundary(boundary) -> np.ndarray:
 
 
 def coral_probs_np(logits, num_classes: Optional[int] = None) -> np.ndarray:
-    """Approximate class probabilities from CORAL logits for display/ensembling.
-
-    P(y > k) = sigmoid(logit_k) is made non-increasing via cumulative minimum,
-    then differenced into class probabilities and renormalized.
-    """
+    """Approximate class probabilities from CORAL / OrderedLogit logits."""
     if isinstance(logits, torch.Tensor):
         arr = logits.detach().cpu().numpy()
     else:
@@ -88,9 +246,8 @@ def coral_probs_np(logits, num_classes: Optional[int] = None) -> np.ndarray:
     n, k_minus_1 = arr.shape
     k = num_classes if num_classes is not None else k_minus_1 + 1
     if k - 1 != k_minus_1:
-        # Infer K from logits when num_classes is omitted/inconsistent.
         k = k_minus_1 + 1
-    cum = 1.0 / (1.0 + np.exp(-np.clip(arr, -60, 60)))  # (N, K-1)
+    cum = 1.0 / (1.0 + np.exp(-np.clip(arr, -60, 60)))
     probs = coral_probs_from_boundary(cum)
     if probs.shape[1] != k:
         k = probs.shape[1]

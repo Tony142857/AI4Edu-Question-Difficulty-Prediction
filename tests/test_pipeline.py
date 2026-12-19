@@ -375,15 +375,18 @@ def test_run_experiments_transformer_checkpoint_default(tmp_path):
 
     exps = run_experiments.build_experiments(["transformer"])
     assert len(exps) == 9
-    assert len(run_experiments.build_experiments(["all"])) == 41
+    assert len(run_experiments.build_experiments(["innovative_rnn"])) == 12
+    assert len(run_experiments.build_experiments(["innovative_transformer"])) == 12
+    assert len(run_experiments.build_experiments(["all"])) == 68
     exp = exps[0]
     ns = argparse.Namespace(
         device="cuda", max_samples=None, epochs=None, batch_size=None, force=False,
-        no_transformer_checkpoint=False,
+        no_transformer_checkpoint=False, amp_dtype="auto", save_every_minutes=10.0,
     )
-    cmd = run_experiments.build_command(exp, ns, tmp_path / "run")
+    cmd = run_experiments.build_command(exp, ns, tmp_path / "run", backup_dir=tmp_path / "backup")
     assert cmd[1] == "-u"  # unbuffered child output for live training logs
     assert "--no-save_full_checkpoint" not in cmd
+    assert "--backup_dir" in cmd
     ns.no_transformer_checkpoint = True
     cmd = run_experiments.build_command(exp, ns, tmp_path / "run")
     assert "--no-save_full_checkpoint" in cmd
@@ -610,7 +613,7 @@ def test_local_env_and_runner_helpers(tmp_path):
         output_root=str(tmp_path / "runs"), device="auto", datasets=["dtqdc"],
         models=["transformer"], batch_size=8, epochs=None, max_samples=None,
         force=False, fail_fast=True, keep_final_checkpoint=True,
-        no_transformer_checkpoint=True,
+        no_transformer_checkpoint=True, amp_dtype="auto", save_every_minutes=10.0,
     )
     cmd = run_local.build_stage_command(ns, "transformer")
     assert "--stage" in cmd and cmd[cmd.index("--stage") + 1] == "transformer"
@@ -619,3 +622,258 @@ def test_local_env_and_runner_helpers(tmp_path):
     assert cmd[cmd.index("--batch_size") + 1] == "8"
     assert "--keep_final_checkpoint" in cmd and "--no_transformer_checkpoint" in cmd
     assert "--fail_fast" in cmd
+
+
+# ---------------------------------------------------------------------------
+# Innovative algorithms, mid-epoch/Drive resume, stacking & Colab hygiene tests
+# ---------------------------------------------------------------------------
+def test_psychometric_features_and_scaler():
+    from models.features import (
+        NUM_PSYCH_FEATURES,
+        FeatureScaler,
+        extract_psychometric_features,
+        extract_psychometric_features_batch,
+    )
+
+    q = "Which statement about DNA replication is NOT true?"
+    opts = ["It is semiconservative", "It requires DNA polymerase", "It occurs only in nucleus", "It uses RNA primer"]
+    ctx = "DNA replication is a semiconservative biological process occurring in both prokaryotic and eukaryotic cells."
+
+    f_q = extract_psychometric_features(q, opts, ctx, input_mode="q")
+    f_qo = extract_psychometric_features(q, opts, ctx, input_mode="qo")
+    f_qoc = extract_psychometric_features(q, opts, ctx, input_mode="qoc")
+    assert f_q.shape == (NUM_PSYCH_FEATURES,)
+    assert np.all(np.isfinite(f_qoc))
+    assert f_q[8] == 1.0  # negation flag detected
+    assert np.allclose(f_q[12:20], 0.0)  # options zeroed under input_mode='q'
+    assert f_qo[12] == 4.0 and np.allclose(f_qo[20:26], 0.0)  # context zeroed under 'qo'
+    assert f_qoc[20] > 0.0 and f_qoc[24] > 0.0
+
+    batch = extract_psychometric_features_batch([q, "水的沸点是多少？"], [opts, ["80", "100"]], [ctx, ""], input_mode="qoc")
+    assert batch.shape == (2, NUM_PSYCH_FEATURES)
+    scaler = FeatureScaler().fit(batch)
+    scaled = scaler.transform(batch)
+    assert np.all(scaled <= 6.0) and np.all(scaled >= -6.0)
+    restored = FeatureScaler.from_dict(scaler.to_dict())
+    assert restored is not None
+    assert np.allclose(scaled, restored.transform(batch), atol=1e-6)
+
+
+def test_ordered_logit_head_and_losses():
+    from models.ordinal import (
+        BalancedOrdinalLoss,
+        DifficultyRegressionLoss,
+        OrderedLogitHead,
+        compute_ordinal_pos_weights,
+    )
+
+    for k in (2, 5):
+        head = OrderedLogitHead(in_dim=16, num_classes=k, dropout=0.1, num_msd=3).eval()
+        x = torch.randn(4, 16)
+        logits = head(x)
+        assert logits.shape == (4, k - 1)
+        probs = torch.sigmoid(logits)
+        if k > 2:
+            assert torch.all(probs[:, :-1] >= probs[:, 1:] - 1e-6)
+
+    pos_w = compute_ordinal_pos_weights([0, 0, 1, 2, 4], num_classes=5)
+    assert pos_w.shape == (4,)
+    ord_crit = BalancedOrdinalLoss(num_classes=5, pos_weight=pos_w, drps_weight=0.3)
+    loss_ord = ord_crit(torch.randn(5, 4, requires_grad=True), torch.tensor([0, 1, 2, 3, 4]))
+    assert torch.isfinite(loss_ord)
+    loss_ord.backward()
+
+    reg_crit = DifficultyRegressionLoss(reg_loss="huber", rank_loss_weight=0.25)
+    # Single-item batch must not NaN
+    loss_single = reg_crit(torch.tensor([0.2], requires_grad=True), torch.tensor([0.5]))
+    assert torch.isfinite(loss_single)
+    loss_multi = reg_crit(torch.randn(6, requires_grad=True), torch.tensor([0.1, 0.2, 0.4, 0.6, 0.8, 0.9]))
+    assert torch.isfinite(loss_multi)
+    loss_multi.backward()
+
+
+def test_ms_attn_net_padding_invariance_and_fp16():
+    from models import build_model
+
+    torch.manual_seed(0)
+    model = build_model(
+        "ms_attn_net", vocab_size=30, embed_dim=24, hidden_dim=16, num_layers=2,
+        dropout=0.0, num_classes=3, task="ordinal", pad_id=0, use_psych_features=True,
+    ).eval()
+    seq_a = [5, 6, 7, 8]
+    seq_b = [9, 10]
+    feats = torch.randn(2, 26)
+    with torch.no_grad():
+        out_single = model(torch.tensor([seq_a], dtype=torch.long), features=feats[:1])
+        attn_single = model.last_attn_weights[:, : len(seq_a)]
+        ids_pad = torch.tensor([seq_a + [0, 0, 0, 0], seq_b + [0, 0, 0, 0, 0, 0]], dtype=torch.long)
+        out_pad = model(ids_pad, attention_mask=ids_pad.ne(0), features=feats)
+    assert torch.allclose(out_single[0], out_pad[0], atol=1e-5)
+    assert torch.allclose(attn_single[0], model.last_attn_weights[0, : len(seq_a)], atol=1e-5)
+
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.float16):
+        out_fp16 = model(ids_pad, attention_mask=ids_pad.ne(0), features=feats)
+    assert torch.isfinite(out_fp16).all()
+    assert model.last_attn_weights.dtype == torch.float32
+    assert torch.allclose(model.last_attn_weights.sum(dim=1), torch.ones(2), atol=1e-5)
+
+
+@pytest.mark.parametrize("task", ["regression", "classification", "ordinal"])
+def test_train_ms_attn_net_and_predictor(tmp_path, task):
+    out = tmp_path / f"ms_attn_{task}"
+    _run_train([
+        "--dataset", "sample", "--model", "ms_attn_net", "--task", task,
+        "--epochs", "2", "--batch_size", "6", "--embed_dim", "32", "--hidden_dim", "24",
+        "--out_dir", str(out),
+    ])
+    assert is_run_complete(out)
+    assert (out / "predictions_val.csv").exists()
+    assert (out / "predictions_test.csv").exists()
+    metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["unseen_test_count"] == 6
+    assert metrics["test_metrics_unseen"] is not None
+
+    predictor = Predictor.load(out / "best_model.pt", device="cpu")
+    res = predictor.predict_components(
+        ["Which statement about DNA replication is NOT true?"],
+        ["It is semiconservative\nIt requires DNA polymerase\nIt occurs only in nucleus\nIt uses RNA primer"],
+        [""],
+    )[0]
+    assert 0.0 <= res["score"] <= 1.0
+    assert res["attention"] and len(res["attention"]) > 0
+    assert res["psych_features"] is not None and "q_negation_flag" in res["psych_features"]
+
+
+@pytest.mark.skipif(os.environ.get("QDP_TEST_TRANSFORMER") != "1", reason="set QDP_TEST_TRANSFORMER=1 to run (uses tiny HF model)")
+@pytest.mark.parametrize("task", ["regression", "ordinal"])
+def test_qdp_transformer_tiny(tmp_path, task):
+    out = tmp_path / f"qdp_tf_{task}"
+    _run_train([
+        "--dataset", "sample", "--model", "qdp_transformer", "--task", task,
+        "--epochs", "1", "--batch_size", "4", "--max_len", "32",
+        "--encoder_name", "hf-internal-testing/tiny-random-bert",
+        "--out_dir", str(out),
+    ])
+    assert not (out / "checkpoint.pt").exists()
+    assert is_run_complete(out)
+    assert (out / "predictions_val.csv").exists()
+    predictor = Predictor.load(out / "best_model.pt", device="cpu")
+    res = predictor.predict_components(["What is 2 + 2?"], ["3\n4\n5\n6"], [""])[0]
+    assert 0.0 <= res["score"] <= 1.0
+    assert res["attention"] and len(res["attention"]) > 0
+    assert res["psych_features"] is not None
+
+
+def test_mid_epoch_checkpoint_and_backup_dir_resume(tmp_path, monkeypatch, capsys):
+    import shutil
+    from models.ordinal import DifficultyRegressionLoss
+
+    out = tmp_path / "local_run"
+    backup = tmp_path / "drive_backup_run"
+
+    orig_forward = DifficultyRegressionLoss.forward
+    calls = {"n": 0}
+
+    def crash_on_third(self, logits, targets):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("simulated colab disconnect mid-epoch")
+        return orig_forward(self, logits, targets)
+
+    monkeypatch.setattr(DifficultyRegressionLoss, "forward", crash_on_third)
+    base_args = [
+        "--dataset", "sample", "--model", "ms_attn_net", "--task", "regression",
+        "--epochs", "1", "--batch_size", "4", "--embed_dim", "24", "--hidden_dim", "16",
+        "--save_every_steps", "2", "--out_dir", str(out), "--backup_dir", str(backup),
+    ]
+    with pytest.raises(RuntimeError, match="simulated colab disconnect"):
+        train.main(base_args)
+
+    # Mid-epoch checkpoint must have been saved & synced to backup_dir at step 2 (8 samples)
+    assert (backup / "checkpoint.pt").exists()
+    ckpt = torch.load(backup / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert ckpt["in_epoch"] is True
+    assert ckpt["epoch"] == 1
+    assert ckpt["epoch_samples_seen"] == 8
+
+    # Wipe local workspace completely to simulate fresh Colab runtime
+    shutil.rmtree(out)
+    monkeypatch.setattr(DifficultyRegressionLoss, "forward", orig_forward)
+    capsys.readouterr()
+
+    _run_train(base_args + ["--resume"])
+    printed = capsys.readouterr().out
+    assert "mid-epoch at epoch 1 (8/18 samples)" in printed
+    assert is_run_complete(out)
+    assert is_run_complete(backup)
+
+    # Subsequent resume after wiping local workspace skips immediately from backup_dir
+    shutil.rmtree(out)
+    capsys.readouterr()
+    _run_train(base_args + ["--resume"])
+    assert "already finished" in capsys.readouterr().out
+
+
+def test_existing_saved_models_backward_compat():
+    dt_ckpt = ROOT / "saved_models" / "dtqdc" / "bilstm_attn_regression_qo_seed42" / "best_model.pt"
+    qd_ckpt = ROOT / "saved_models" / "qdiff" / "bilstm_attn_ordinal_q_seed42" / "best_model.pt"
+    for p in (dt_ckpt, qd_ckpt):
+        if p.exists():
+            pred = Predictor.load(p, device="cpu")
+            res = pred.predict_components(["测试题目"], ["A\nB"], [""])[0]
+            assert 0.0 <= res["score"] <= 1.0
+
+
+def test_cross_model_ensemble_and_unseen_aggregation(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_results
+
+    runs = []
+    for model, v_scores, t_scores in [
+        ("bilstm_attn", [0.2, 0.8], [0.25, 0.75]),
+        ("ms_attn_net", [0.1, 0.9], [0.12, 0.88]),
+    ]:
+        rdir = tmp_path / model
+        rdir.mkdir()
+        pd.DataFrame(
+            {"id": ["1", "2"], "y_true_label": [0.1, 0.9], "y_true_class": [0, 2], "y_pred_class": [0, 2], "y_pred_name": ["e", "h"], "y_pred_score": v_scores}
+        ).to_csv(rdir / "predictions_val.csv", index=False)
+        pd.DataFrame(
+            {"id": ["1", "2"], "y_true_label": [0.1, 0.9], "y_true_class": [0, 2], "y_pred_class": [0, 2], "y_pred_name": ["e", "h"], "y_pred_score": t_scores}
+        ).to_csv(rdir / "predictions_test.csv", index=False)
+        (rdir / "config.json").write_text(
+            json.dumps({"num_classes": 3, "class_score_centers": [0.0, 0.5, 1.0], "label_thresholds": [0.25, 0.75]}),
+            encoding="utf-8",
+        )
+        runs.append({
+            "run": model, "run_dir": str(rdir), "dataset": "sample", "task": "regression",
+            "model": model, "input_mode": "qo", "seed": 42,
+            "test_metrics_unseen": {"rmse": 0.1}, "unseen_test_count": 2, "total_test_count": 2,
+        })
+
+    cross = build_results.compute_cross_model_ensembles(runs, tmp_path)
+    assert cross is not None and len(cross) == 1
+    assert cross.iloc[0]["rmse"] <= 0.15
+    unseen = build_results.aggregate_unseen(runs)
+    assert unseen is not None and len(unseen) == 2
+
+
+def test_colab_bundle_and_notebook_valid(tmp_path):
+    import zipfile
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import make_colab_bundle
+
+    nb_path = ROOT / "colab" / "QDP_Colab_Training.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4 and len(nb["cells"]) >= 10
+
+    out_zip = tmp_path / "bundle.zip"
+    n_files, _ = make_colab_bundle.build_bundle(out_zip, ROOT)
+    assert n_files >= 20 and out_zip.exists()
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = zf.namelist()
+    assert "train.py" in names
+    assert "models/ms_attn_net.py" in names
+    assert "models/qdp_transformer.py" in names
+    assert "colab/QDP_Colab_Training.ipynb" in names
+    assert not any(n.startswith(("data/raw/", "data/processed/", ".venv/", ".cache/", "saved_models/")) for n in names)

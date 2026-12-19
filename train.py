@@ -4,19 +4,20 @@
 Examples
 --------
 Smoke test on the synthetic sample:
-    python train.py --dataset sample --model bilstm_attn --task regression --epochs 3
+    python train.py --dataset sample --model ms_attn_net --task regression --epochs 3
 
 Real experiment (after data preparation):
-    python train.py --dataset dtqdc --model bilstm_attn --task regression --seed 42 \
-        --out_dir results/runs/dtqdc_bilstm_attn_reg_qo_seed42
+    python train.py --dataset dtqdc --model qdp_transformer --task regression --seed 42 \
+        --out_dir results/runs/dtqdc_qdp_transformer_regression_qo_seed42
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import math
 import platform
 import random
+import signal
 import sys
 import time
 from contextlib import nullcontext
@@ -27,12 +28,15 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, Dataset, Subset
 
 # Import utils first so that cache directories are redirected into the project.
 import utils  # noqa: F401
 from utils import (
     ROOT,
+    atomic_copy_file,
+    atomic_joblib_dump,
+    atomic_write_dataframe,
     build_vocab,
     collate_lstm,
     compute_class_weights,
@@ -42,10 +46,9 @@ from utils import (
     ensure_dir,
     format_seconds,
     get_device,
-    atomic_joblib_dump,
-    atomic_write_dataframe,
     is_higher_better,
     is_run_complete,
+    make_cosine_scheduler,
     make_linear_scheduler,
     map_scores_to_levels,
     plot_loss_curve,
@@ -61,11 +64,15 @@ from utils import (
 from data_pipeline import build_input_text, get_dataset_config, load_dataset_bundle
 from models import (
     ALL_MODELS,
+    BalancedOrdinalLoss,
     CoralLoss,
+    DifficultyRegressionLoss,
+    NUM_PSYCH_FEATURES,
     build_model,
-    coral_predict,
+    compute_ordinal_pos_weights,
     coral_probs_np,
 )
+from models.features import FeatureScaler, extract_psychometric_features_batch
 
 TASK_LABELS_ZH = {
     "regression": "回归 0–1",
@@ -88,9 +95,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--weight_decay", type=float, default=None)
     parser.add_argument("--warmup_ratio", type=float, default=0.1)
+    parser.add_argument("--scheduler", choices=["linear", "cosine"], default=None)
+    parser.add_argument("--llrd", type=float, default=None, help="Layer-wise LR decay for qdp_transformer.")
+    parser.add_argument("--head_lr_mult", type=float, default=None, help="LR multiplier for task head / fusion.")
+    parser.add_argument("--grad_accum_steps", type=int, default=None)
     parser.add_argument("--max_len", type=int, default=None)
-    parser.add_argument("--embed_dim", type=int, default=128)
-    parser.add_argument("--hidden_dim", type=int, default=128)
+    parser.add_argument("--embed_dim", type=int, default=None)
+    parser.add_argument("--hidden_dim", type=int, default=None)
     parser.add_argument("--num_layers", type=int, default=2)
     parser.add_argument("--dropout", type=float, default=None)
     parser.add_argument("--encoder_name", type=str, default=None)
@@ -100,22 +111,33 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--balance_train", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--class_weight", action="store_true")
     parser.add_argument("--label_smoothing", type=float, default=0.0)
-    parser.add_argument("--reg_loss", choices=["mse", "bce", "huber"], default="mse")
+    parser.add_argument("--reg_loss", choices=["mse", "bce", "huber"], default=None)
+    parser.add_argument("--use_psych_features", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--rank_loss_weight", type=float, default=None)
+    parser.add_argument("--aux_ordinal_weight", type=float, default=None)
+    parser.add_argument("--drps_weight", type=float, default=None)
+    parser.add_argument("--ordinal_balanced", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--grad_checkpointing", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--monitor", type=str, default=None)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--amp_dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
     parser.add_argument("--num_workers", type=int, default=0)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--out_dir", type=str, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--save_full_checkpoint", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--save_every_minutes", type=float, default=10.0)
+    parser.add_argument("--save_every_steps", type=int, default=0)
     parser.add_argument(
-        "--keep_final_checkpoint", action=argparse.BooleanOptionalAction, default=False,
+        "--keep_final_checkpoint",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="Keep the (large) optimizer checkpoint.pt of a Transformer run after it has fully completed. "
-             "By default it is removed once _SUCCESS.json is written, to save local disk space; "
-             "unfinished/interrupted runs always keep their checkpoint for resume.",
+        "By default it is removed once _SUCCESS.json is written, to save disk space; "
+        "unfinished/interrupted runs always keep their checkpoint for resume.",
     )
     parser.add_argument("--backup_dir", type=str, default=None)
     return parser.parse_args(argv)
@@ -192,10 +214,27 @@ def _make_texts(df: pd.DataFrame, input_mode: str) -> List[str]:
     ]
 
 
+def _extract_features_df(df: pd.DataFrame, input_mode: str) -> np.ndarray:
+    return extract_psychometric_features_batch(
+        df["question"].astype(str).tolist(),
+        df["options"].astype(str).tolist(),
+        df["context"].astype(str).tolist(),
+        input_mode=input_mode,
+    )
+
+
 def _targets(df: pd.DataFrame, task: str) -> np.ndarray:
     if task == "regression":
         return df["label"].astype(np.float32).values
     return df["class_label"].astype(np.int64).values
+
+
+def _default_qdp_encoder(dataset: str, cfg: dict) -> Optional[str]:
+    if dataset == "dtqdc":
+        return "hfl/chinese-roberta-wwm-ext"
+    if dataset in ("racepp", "qdiff"):
+        return "microsoft/deberta-v3-base"
+    return cfg.get("default_encoder")
 
 
 def _resolve(args: argparse.Namespace) -> dict:
@@ -211,35 +250,83 @@ def _resolve(args: argparse.Namespace) -> dict:
         raise SystemExit("tfidf_ridge only supports regression; use tfidf_logreg for classification/ordinal.")
     if args.model == "tfidf_logreg" and task == "regression":
         raise SystemExit("tfidf_logreg only supports classification/ordinal; use tfidf_ridge for regression.")
-    if args.model == "mean" and task == "ordinal":
-        pass  # majority class baseline is valid for ordinal as well
 
     meta, splits = load_dataset_bundle(args.dataset)
     num_classes = int(meta["num_classes"])
 
+    is_transformer = args.model in ("transformer", "qdp_transformer")
+    is_innovative = args.model in ("ms_attn_net", "qdp_transformer")
+
+    if args.embed_dim is None:
+        args.embed_dim = 192 if args.model == "ms_attn_net" else 128
+    if args.hidden_dim is None:
+        args.hidden_dim = 160 if args.model == "ms_attn_net" else 128
     if args.epochs is None:
-        if args.model == "transformer":
+        if is_transformer:
             args.epochs = int(cfg.get("transformer_epochs", 4))
         else:
             args.epochs = int(cfg.get("default_epochs", 10))
     if args.max_len is None:
         args.max_len = int(cfg.get("default_max_len", 128))
     if args.batch_size is None:
-        args.batch_size = 16 if args.model == "transformer" else 64
+        if args.model == "qdp_transformer" and args.dataset == "racepp":
+            args.batch_size = 8
+        elif is_transformer:
+            args.batch_size = 16
+        else:
+            args.batch_size = 64
+    if args.grad_accum_steps is None:
+        args.grad_accum_steps = 2 if (args.model == "qdp_transformer" and args.dataset == "racepp") else 1
+    args.grad_accum_steps = max(1, int(args.grad_accum_steps))
     if args.lr is None:
-        args.lr = 2e-5 if args.model == "transformer" else 1e-3
+        if is_transformer:
+            args.lr = 3e-5 if (args.model == "qdp_transformer" and args.dataset == "qdiff") else 2e-5
+        else:
+            args.lr = 1e-3
     if args.weight_decay is None:
-        args.weight_decay = 0.01 if args.model == "transformer" else 1e-4
+        if is_transformer:
+            args.weight_decay = 0.01
+        elif args.model == "ms_attn_net":
+            args.weight_decay = 1e-3
+        else:
+            args.weight_decay = 1e-4
     if args.dropout is None:
-        args.dropout = 0.1 if args.model == "transformer" else 0.3
+        args.dropout = 0.1 if is_transformer else 0.3
     if args.min_freq is None:
         args.min_freq = int(cfg.get("min_freq", 2))
     if args.encoder_name is None:
-        args.encoder_name = cfg.get("default_encoder")
+        args.encoder_name = (
+            _default_qdp_encoder(args.dataset, cfg)
+            if args.model == "qdp_transformer"
+            else cfg.get("default_encoder")
+        )
     if args.balance_train is None:
         args.balance_train = bool(cfg.get("balance_train_default", False))
     if args.monitor is None:
         args.monitor = "rmse" if task == "regression" else "macro_f1"
+    if args.scheduler is None:
+        args.scheduler = "cosine" if is_innovative else "linear"
+    if args.llrd is None:
+        args.llrd = 0.9 if args.model == "qdp_transformer" else 1.0
+    if args.head_lr_mult is None:
+        args.head_lr_mult = 5.0 if args.model == "qdp_transformer" else 1.0
+    if args.reg_loss is None:
+        args.reg_loss = "huber" if is_innovative else "mse"
+    if args.use_psych_features is None:
+        args.use_psych_features = bool(is_innovative)
+    if args.rank_loss_weight is None:
+        args.rank_loss_weight = 0.25 if (is_innovative and task == "regression") else 0.0
+    if args.aux_ordinal_weight is None:
+        args.aux_ordinal_weight = 0.15 if (is_innovative and task == "regression" and num_classes > 1) else 0.0
+    if args.drps_weight is None:
+        args.drps_weight = 0.3 if (is_innovative and task == "ordinal") else 0.0
+    if args.ordinal_balanced is None:
+        args.ordinal_balanced = bool(is_innovative and task == "ordinal")
+    if args.grad_checkpointing is None:
+        args.grad_checkpointing = bool(
+            args.model == "qdp_transformer"
+            and (int(args.max_len) >= 256 or "deberta" in str(args.encoder_name or "").lower())
+        )
 
     args.task = task
     args.input_mode = input_mode
@@ -266,7 +353,7 @@ def _decode_outputs(task: str, logits: np.ndarray, num_classes: int, thresholds,
         else:
             score = levels.astype(np.float64) / max(1, num_classes - 1)
         return {"score": np.clip(score, 0, 1), "levels": levels, "probs": probs, "boundary": None}
-    # ordinal / CORAL
+    # ordinal (CORAL / OrderedLogit)
     cum = 1.0 / (1.0 + np.exp(-np.clip(logits, -60, 60)))
     levels = np.sum(cum > 0.5, axis=1).astype(np.int64)
     levels = np.clip(levels, 0, num_classes - 1)
@@ -296,6 +383,36 @@ def _task_metrics(task: str, df: pd.DataFrame, pred: dict, meta: dict) -> Dict[s
     metrics["score_mae"] = float(reg["mae"])
     metrics["score_rmse"] = float(reg["rmse"])
     return metrics
+
+
+def _norm_question(text: str) -> str:
+    return " ".join(str(text).strip().lower().split())
+
+
+def _compute_unseen_test_metrics(
+    task: str,
+    train_questions: List[str],
+    test_df: pd.DataFrame,
+    test_pred: dict,
+    meta: dict,
+) -> Tuple[Optional[Dict[str, float]], int, int]:
+    """Evaluate metrics on test questions not verbatim present in train split."""
+    total_n = int(len(test_df))
+    if total_n == 0:
+        return None, 0, 0
+    train_set = {_norm_question(q) for q in train_questions}
+    mask = np.array([_norm_question(q) not in train_set for q in test_df["question"].astype(str).tolist()], dtype=bool)
+    unseen_n = int(mask.sum())
+    if unseen_n == 0:
+        return None, 0, total_n
+    sub_df = test_df.iloc[mask].reset_index(drop=True)
+    sub_pred = {
+        "score": np.asarray(test_pred["score"])[mask],
+        "levels": np.asarray(test_pred["levels"])[mask],
+        "probs": np.asarray(test_pred["probs"])[mask] if test_pred.get("probs") is not None else None,
+        "boundary": np.asarray(test_pred["boundary"])[mask] if test_pred.get("boundary") is not None else None,
+    }
+    return _task_metrics(task, sub_df, sub_pred, meta), unseen_n, total_n
 
 
 def _prediction_frame(df: pd.DataFrame, pred: dict, meta: dict) -> pd.DataFrame:
@@ -342,6 +459,41 @@ def _summary_base(args, meta: dict, device: Optional[torch.device] = None) -> di
     }
 
 
+def _sync_backup(out_dir: Path, backup_dir: Optional[str], files: List[str]) -> None:
+    if not backup_dir:
+        return
+    bdir = ensure_dir(backup_dir)
+    for name in files:
+        src = out_dir / name
+        if src.exists():
+            try:
+                atomic_copy_file(src, bdir / name, retries=3)
+            except Exception as e:  # pragma: no cover - backup should never crash training
+                print(f"[warn] backup failed for {name}: {e}")
+
+
+def _restore_from_backup(out_dir: Path, backup_dir: Optional[str]) -> None:
+    if not backup_dir:
+        return
+    bdir = Path(backup_dir)
+    if not bdir.exists():
+        return
+    b_ckpt = bdir / "checkpoint.pt"
+    l_ckpt = out_dir / "checkpoint.pt"
+    if not b_ckpt.exists():
+        return
+    if l_ckpt.exists() and b_ckpt.stat().st_mtime <= l_ckpt.stat().st_mtime + 1.0:
+        return
+    print(f"[resume] restoring newer checkpoint/state from backup_dir: {bdir}")
+    for name in ["checkpoint.pt", "best_model.pt", "history.csv", "loss_curve.png", "config.json"]:
+        src = bdir / name
+        if src.exists():
+            try:
+                atomic_copy_file(src, out_dir / name, retries=3)
+            except Exception as e:
+                print(f"[warn] failed restoring {name} from backup_dir: {e}")
+
+
 def _write_outputs(
     out_dir: Path,
     args,
@@ -353,6 +505,8 @@ def _write_outputs(
     loadable_in_app: bool,
     config: dict,
     val_metrics: Optional[dict] = None,
+    val_pred_df: Optional[pd.DataFrame] = None,
+    backup_dir: Optional[str] = None,
 ) -> None:
     write_json(config, out_dir / "config.json")
     summary = _summary_base(args, meta)
@@ -363,6 +517,8 @@ def _write_outputs(
     summary["artifact"] = artifact
     summary["loadable_in_app"] = bool(loadable_in_app)
     write_json(summary, out_dir / "metrics.json")
+    if val_pred_df is not None:
+        atomic_write_dataframe(val_pred_df, out_dir / "predictions_val.csv", index=False, encoding="utf-8")
     if pred_df is not None:
         atomic_write_dataframe(pred_df, out_dir / "predictions_test.csv", index=False, encoding="utf-8")
     card = {
@@ -390,8 +546,6 @@ def _write_outputs(
     }
     write_json(card, out_dir / "model_card.json")
     # Completion marker is written LAST, after every required artifact is safely on disk.
-    # run_experiments/train treat a run as complete only when this marker (or a fully
-    # validated legacy output set) exists, so an interrupted run is never skipped.
     write_json(
         {
             "status": "completed",
@@ -407,6 +561,24 @@ def _write_outputs(
         },
         out_dir / "_SUCCESS.json",
     )
+    if backup_dir:
+        _sync_backup(
+            out_dir,
+            backup_dir,
+            [
+                "config.json",
+                "history.csv",
+                "loss_curve.png",
+                "best_model.pt",
+                "baseline.json",
+                "baseline_model.joblib",
+                "metrics.json",
+                "predictions_val.csv",
+                "predictions_test.csv",
+                "model_card.json",
+                "_SUCCESS.json",
+            ],
+        )
 
 
 def _build_config(args, meta: dict, device: Optional[torch.device], model_kwargs: dict, extra: dict) -> dict:
@@ -425,19 +597,30 @@ def _build_config(args, meta: dict, device: Optional[torch.device], model_kwargs
             "resolved_hyperparams": {
                 "epochs": int(args.epochs),
                 "batch_size": int(args.batch_size),
+                "grad_accum_steps": int(args.grad_accum_steps),
                 "lr": float(args.lr),
                 "weight_decay": float(args.weight_decay),
                 "dropout": float(args.dropout),
                 "warmup_ratio": float(args.warmup_ratio),
+                "scheduler": args.scheduler,
+                "llrd": float(args.llrd),
+                "head_lr_mult": float(args.head_lr_mult),
                 "grad_clip": float(args.grad_clip),
                 "patience": int(args.patience),
                 "reg_loss": args.reg_loss,
                 "class_weight": bool(args.class_weight),
                 "label_smoothing": float(args.label_smoothing),
+                "use_psych_features": bool(args.use_psych_features),
+                "rank_loss_weight": float(args.rank_loss_weight),
+                "aux_ordinal_weight": float(args.aux_ordinal_weight),
+                "drps_weight": float(args.drps_weight),
+                "ordinal_balanced": bool(args.ordinal_balanced),
+                "grad_checkpointing": bool(args.grad_checkpointing),
                 "seed": int(args.seed),
                 "balance_train": bool(args.balance_train),
                 "max_samples": args.max_samples,
                 "use_amp": bool(args.amp),
+                "amp_dtype": args.amp_dtype,
             },
             "command": " ".join([Path(sys.argv[0]).name] + sys.argv[1:]),
         }
@@ -450,54 +633,58 @@ def _build_config(args, meta: dict, device: Optional[torch.device], model_kwargs
 # Baseline models
 # ---------------------------------------------------------------------------
 def _truncate_for_tfidf(text: str, max_len: Optional[int]) -> str:
-    """Truncate a baseline input to the same token budget used by neural models.
-
-    Bi-LSTM (``encode_text``) and Transformer (``tokenizer(truncation=True)``) both
-    only see the first ``max_len`` tokens. Without this, TF-IDF on RACE++ would
-    consume every article token (~330 tokens x 100k docs, plus bigrams) while the
-    neural models are capped at 256 tokens: unfair comparison and a large memory /
-    runtime/memory spike. Truncating makes the comparison consistent and safe.
-    """
+    """Truncate a baseline input to the same token budget used by neural models."""
     toks = tokenize_text(text)
     if max_len is not None and int(max_len) > 0 and len(toks) > int(max_len):
         toks = toks[: int(max_len)]
     return " ".join(toks)
 
 
-def _run_baseline(args, meta: dict, splits: dict, texts: Dict[str, List[str]], out_dir: Path) -> None:
+def _run_baseline(
+    args,
+    meta: dict,
+    splits: dict,
+    texts: Dict[str, List[str]],
+    out_dir: Path,
+    raw_train_questions: List[str],
+) -> None:
     task = args.task
     K = int(meta["num_classes"])
-    train_df, test_df = splits["train"], splits["test"]
+    train_df, val_df, test_df = splits["train"], splits["val"], splits["test"]
     centers = [float(x) for x in meta.get("class_score_centers", [])]
     thresholds = [float(x) for x in meta.get("label_thresholds", [])]
     t0 = time.time()
     artifact_file = None
-    save_payload = None
-    if args.model == "mean":
+
+    def _predict_mean(n_rows: int) -> dict:
         if task == "regression":
             constant = float(np.mean(train_df["label"].astype(float).values))
-            raw_score = np.full(len(test_df), constant, dtype=float)
-            pred = {
+            raw_score = np.full(n_rows, constant, dtype=float)
+            return {
                 "score": np.clip(raw_score, 0, 1),
-                "levels": np.clip(map_scores_to_levels(raw_score, thresholds), 0, K - 1) if thresholds else np.zeros(len(raw_score), dtype=int),
+                "levels": np.clip(map_scores_to_levels(raw_score, thresholds), 0, K - 1) if thresholds else np.zeros(n_rows, dtype=int),
                 "probs": None,
                 "boundary": None,
+                "_payload": {"kind": "mean", "task": task, "constant": constant},
             }
-            save_payload = {"kind": "mean", "task": task, "constant": constant}
-        else:
-            counts = train_df["class_label"].value_counts()
-            const_cls = int(counts.idxmax())
-            probs = np.zeros((len(test_df), K), dtype=float)
-            probs[:, const_cls] = 1.0
-            pred = {
-                "score": np.full(len(test_df), centers[const_cls] if len(centers) == K else const_cls / max(1, K - 1)),
-                "levels": np.full(len(test_df), const_cls, dtype=int),
-                "probs": probs,
-                "boundary": None,
-            }
-            save_payload = {"kind": "mean", "task": task, "constant_class": const_cls}
-        if save_payload is not None:
-            write_json(save_payload, out_dir / "baseline.json")
+        counts = train_df["class_label"].value_counts()
+        const_cls = int(counts.idxmax())
+        probs = np.zeros((n_rows, K), dtype=float)
+        probs[:, const_cls] = 1.0
+        return {
+            "score": np.full(n_rows, centers[const_cls] if len(centers) == K else const_cls / max(1, K - 1)),
+            "levels": np.full(n_rows, const_cls, dtype=int),
+            "probs": probs,
+            "boundary": None,
+            "_payload": {"kind": "mean", "task": task, "constant_class": const_cls},
+        }
+
+    if args.model == "mean":
+        pred_val = _predict_mean(len(val_df))
+        pred = _predict_mean(len(test_df))
+        save_payload = pred.pop("_payload")
+        pred_val.pop("_payload", None)
+        write_json(save_payload, out_dir / "baseline.json")
         artifact = None
     else:
         from sklearn.feature_extraction.text import TfidfVectorizer
@@ -511,46 +698,63 @@ def _run_baseline(args, meta: dict, splits: dict, texts: Dict[str, List[str]], o
             sublinear_tf=True,
         )
         train_texts = [_truncate_for_tfidf(t, args.max_len) for t in texts["train"]]
+        val_texts = [_truncate_for_tfidf(t, args.max_len) for t in texts["val"]]
         test_texts = [_truncate_for_tfidf(t, args.max_len) for t in texts["test"]]
         X_train = vec.fit_transform(train_texts)
+        X_val = vec.transform(val_texts)
         X_test = vec.transform(test_texts)
         if task == "regression":
             estimator = Ridge(alpha=1.0)
             estimator.fit(X_train, train_df["label"].astype(float).values)
-            raw = np.clip(estimator.predict(X_test), 0.0, 1.0)
-            pred = {
-                "score": raw,
-                "levels": np.clip(map_scores_to_levels(raw, thresholds), 0, K - 1) if thresholds else np.zeros(len(raw), dtype=int),
-                "probs": None,
-                "boundary": None,
-            }
+
+            def _pred_reg(X_mat):
+                raw = np.clip(estimator.predict(X_mat), 0.0, 1.0)
+                return {
+                    "score": raw,
+                    "levels": np.clip(map_scores_to_levels(raw, thresholds), 0, K - 1) if thresholds else np.zeros(len(raw), dtype=int),
+                    "probs": None,
+                    "boundary": None,
+                }
+
+            pred_val = _pred_reg(X_val)
+            pred = _pred_reg(X_test)
         else:
             estimator = LogisticRegression(
                 max_iter=2000, C=1.0, class_weight="balanced", solver="lbfgs"
             )
             estimator.fit(X_train, train_df["class_label"].astype(int).values)
-            raw_probs = estimator.predict_proba(X_test)
-            probs = np.zeros((len(test_df), K), dtype=float)
-            for j, cls in enumerate(estimator.classes_):
-                if 0 <= int(cls) < K:
-                    probs[:, int(cls)] = raw_probs[:, j]
-            row_sum = probs.sum(axis=1, keepdims=True)
-            probs = np.where(row_sum > 0, probs / np.maximum(row_sum, 1e-12), 1.0 / K)
-            levels = np.argmax(probs, axis=1).astype(int)
-            if len(centers) == K:
-                score = probs @ np.asarray(centers, dtype=float)
-            else:
-                score = levels / max(1, K - 1)
-            pred = {"score": np.clip(score, 0, 1), "levels": levels, "probs": probs, "boundary": None}
+
+            def _pred_cls(X_mat, n_rows: int):
+                raw_probs = estimator.predict_proba(X_mat)
+                probs = np.zeros((n_rows, K), dtype=float)
+                for j, cls in enumerate(estimator.classes_):
+                    if 0 <= int(cls) < K:
+                        probs[:, int(cls)] = raw_probs[:, j]
+                row_sum = probs.sum(axis=1, keepdims=True)
+                probs = np.where(row_sum > 0, probs / np.maximum(row_sum, 1e-12), 1.0 / K)
+                levels = np.argmax(probs, axis=1).astype(int)
+                if len(centers) == K:
+                    score = probs @ np.asarray(centers, dtype=float)
+                else:
+                    score = levels / max(1, K - 1)
+                return {"score": np.clip(score, 0, 1), "levels": levels, "probs": probs, "boundary": None}
+
+            pred_val = _pred_cls(X_val, len(val_df))
+            pred = _pred_cls(X_test, len(test_df))
+
         artifact_file = "baseline_model.joblib"
         atomic_joblib_dump(
             {"vectorizer": vec, "estimator": estimator, "task": task, "model": args.model, "input_mode": args.input_mode},
             out_dir / artifact_file,
         )
-        artifact = None  # baselines are not exposed in the neural Predictor dropdown
-        save_payload = None
+        artifact = None
 
+    val_metrics = _task_metrics(task, val_df, pred_val, meta)
     test_metrics = _task_metrics(task, test_df, pred, meta)
+    unseen_metrics, unseen_n, total_test_n = _compute_unseen_test_metrics(
+        task, raw_train_questions, test_df, pred, meta
+    )
+    val_pred_df = _prediction_frame(val_df, pred_val, meta)
     pred_df = _prediction_frame(test_df, pred, meta)
     elapsed = time.time() - t0
     config = _build_config(
@@ -571,6 +775,9 @@ def _run_baseline(args, meta: dict, splits: dict, texts: Dict[str, List[str]], o
         "monitor": args.monitor,
         "train_time_sec": float(elapsed),
         "split_sizes": {k: int(len(v)) for k, v in splits.items()},
+        "test_metrics_unseen": unseen_metrics,
+        "unseen_test_count": unseen_n,
+        "total_test_count": total_test_n,
         "cache_note": "baseline (no loss curve)",
     }
     _write_outputs(
@@ -583,7 +790,9 @@ def _run_baseline(args, meta: dict, splits: dict, texts: Dict[str, List[str]], o
         artifact=artifact,
         loadable_in_app=False,
         config=config,
-        val_metrics=None,
+        val_metrics=val_metrics,
+        val_pred_df=val_pred_df,
+        backup_dir=args.backup_dir,
     )
     print(f"[baseline:{args.model}] test metrics: " + ", ".join(f"{k}={v:.4f}" for k, v in test_metrics.items()))
     print(f"[done] outputs -> {out_dir} ({format_seconds(elapsed)})")
@@ -592,9 +801,68 @@ def _run_baseline(args, meta: dict, splits: dict, texts: Dict[str, List[str]], o
 # ---------------------------------------------------------------------------
 # Neural training
 # ---------------------------------------------------------------------------
-def _autocast_ctx(enabled: bool):
-    if enabled:
-        return torch.amp.autocast("cuda", dtype=torch.float16)
+class _TransformerDataset(Dataset):
+    def __init__(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        labels: torch.Tensor,
+        features: Optional[torch.Tensor] = None,
+        aux_labels: Optional[torch.Tensor] = None,
+    ):
+        self.input_ids = input_ids
+        self.attention_mask = attention_mask
+        self.labels = labels
+        self.features = features
+        self.aux_labels = aux_labels
+
+    def __len__(self) -> int:
+        return int(self.input_ids.size(0))
+
+    def __getitem__(self, idx: int) -> dict:
+        item = {
+            "input_ids": self.input_ids[idx],
+            "attention_mask": self.attention_mask[idx],
+            "labels": self.labels[idx],
+        }
+        if self.features is not None:
+            item["features"] = self.features[idx]
+        if self.aux_labels is not None:
+            item["aux_labels"] = self.aux_labels[idx]
+        return item
+
+
+def _resolve_amp(device: torch.device, amp_enabled: bool, amp_dtype: str, encoder_name: Optional[str]):
+    if not (amp_enabled and device.type == "cuda"):
+        return False, torch.float32, False
+    enc_low = str(encoder_name or "").lower()
+    bf16_ok = False
+    try:
+        bf16_ok = bool(torch.cuda.is_bf16_supported())
+    except Exception:
+        bf16_ok = False
+
+    if amp_dtype == "fp32":
+        return False, torch.float32, False
+    if amp_dtype == "bf16":
+        if bf16_ok:
+            return True, torch.bfloat16, False
+        print("[warn] --amp_dtype bf16 requested but GPU does not support BF16; falling back to fp16.")
+        return True, torch.float16, True
+    if amp_dtype == "fp16":
+        return True, torch.float16, True
+    # auto
+    if bf16_ok:
+        return True, torch.bfloat16, False
+    if "deberta" in enc_low:
+        # DeBERTa-v3 disentangled attention frequently overflows in pure fp16 on T4/sm_75.
+        return False, torch.float32, False
+    return True, torch.float16, True
+
+
+def _autocast_ctx(enabled: bool, dtype: torch.dtype):
+    if enabled and dtype in (torch.float16, torch.bfloat16):
+        return torch.amp.autocast("cuda", dtype=dtype)
     return nullcontext()
 
 
@@ -612,12 +880,22 @@ def _unpack_batch(batch, device: torch.device):
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         attention_mask = batch["attention_mask"].to(device, non_blocking=True)
         labels = batch["labels"].to(device, non_blocking=True)
+        features = batch["features"].to(device, non_blocking=True) if "features" in batch else None
+        aux_labels = batch["aux_labels"].to(device, non_blocking=True) if "aux_labels" in batch else None
     else:
         input_ids, attention_mask, labels = batch
         input_ids = input_ids.to(device, non_blocking=True)
         attention_mask = attention_mask.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
-    return input_ids, attention_mask, labels
+        features = None
+        aux_labels = None
+    return input_ids, attention_mask, labels, features, aux_labels
+
+
+def _forward_model(model: nn.Module, input_ids: torch.Tensor, attention_mask: torch.Tensor, features: Optional[torch.Tensor]):
+    if features is not None and hasattr(model, "use_psych_features"):
+        return model(input_ids=input_ids, attention_mask=attention_mask, features=features)
+    return model(input_ids=input_ids, attention_mask=attention_mask)
 
 
 def _resume_mismatch(old_cfg: dict, new_cfg: dict) -> List[str]:
@@ -629,18 +907,18 @@ def _resume_mismatch(old_cfg: dict, new_cfg: dict) -> List[str]:
     ]:
         if str(old_cfg.get(key)) != str(new_cfg.get(key)):
             mismatches.append(key)
-    # Older checkpoints did not store the monitored metric; only compare when present.
     if old_cfg.get("monitor") is not None and str(old_cfg.get("monitor")) != str(new_cfg.get("monitor")):
         mismatches.append("monitor")
     if old_cfg.get("model_kwargs") != new_cfg.get("model_kwargs"):
         mismatches.append("model_kwargs")
     old_h = old_cfg.get("resolved_hyperparams") or {}
     new_h = new_cfg.get("resolved_hyperparams") or {}
-    # epochs / patience are allowed to differ (e.g. extending a run), training-critical
-    # options must match for an exact resume; otherwise we restart the run cleanly.
     for key in [
-        "batch_size", "lr", "weight_decay", "dropout", "warmup_ratio",
+        "batch_size", "grad_accum_steps", "lr", "weight_decay", "dropout",
+        "warmup_ratio", "scheduler", "llrd", "head_lr_mult",
         "grad_clip", "reg_loss", "class_weight", "label_smoothing",
+        "use_psych_features", "rank_loss_weight", "aux_ordinal_weight",
+        "drps_weight", "ordinal_balanced",
         "balance_train", "max_samples",
     ]:
         if key in old_h and key in new_h and old_h.get(key) != new_h.get(key):
@@ -651,7 +929,8 @@ def _resume_mismatch(old_cfg: dict, new_cfg: dict) -> List[str]:
 def _discard_training_state(out_dir: Path) -> None:
     for fname in [
         "checkpoint.pt", "best_model.pt", "history.csv", "loss_curve.png",
-        "config.json", "model_card.json", "metrics.json", "predictions_test.csv",
+        "config.json", "model_card.json", "metrics.json",
+        "predictions_val.csv", "predictions_test.csv",
         "_SUCCESS.json", "baseline.json", "baseline_model.joblib",
     ]:
         p = out_dir / fname
@@ -677,42 +956,41 @@ def _calc_loss(task: str, criterion, logits: torch.Tensor, labels: torch.Tensor)
     if task == "regression":
         return criterion(logits.squeeze(-1).float(), labels.float())
     if task == "classification":
-        # Keep loss computation in float32 for numerical stability under autocast.
         return criterion(logits.float(), labels.long())
     return criterion(logits.float(), labels.long())
 
 
-def _run_eval(model, loader, device, task, criterion, amp, meta) -> Tuple[float, dict, dict, np.ndarray]:
+def _run_eval(model, loader, device, task, criterion, amp, amp_dtype, meta) -> Tuple[float, dict]:
     model.eval()
     total_loss = 0.0
     total_n = 0
     logits_list = []
-    labels_list = []
     with torch.no_grad():
         for batch in loader:
-            input_ids, attention_mask, labels = _unpack_batch(batch, device)
-            with _autocast_ctx(amp):
-                logits = model(input_ids=input_ids, attention_mask=attention_mask)
+            input_ids, attention_mask, labels, features, _ = _unpack_batch(batch, device)
+            with _autocast_ctx(amp, amp_dtype):
+                logits = _forward_model(model, input_ids, attention_mask, features)
                 loss = _calc_loss(task, criterion, logits, labels)
             bs = int(labels.shape[0])
             total_loss += float(loss.item()) * bs
             total_n += bs
             logits_list.append(logits.detach().float().cpu().numpy())
-            labels_list.append(labels.detach().float().cpu().numpy())
-    logits = np.concatenate(logits_list, axis=0) if logits_list else np.zeros((0, 1))
-    labels = np.concatenate(labels_list, axis=0) if labels_list else np.zeros((0,))
+    logits_arr = np.concatenate(logits_list, axis=0) if logits_list else np.zeros((0, 1))
     pred = _decode_outputs(
-        task, logits, int(meta["num_classes"]), meta.get("label_thresholds") or [], meta.get("class_score_centers") or []
+        task, logits_arr, int(meta["num_classes"]),
+        meta.get("label_thresholds") or [],
+        meta.get("class_score_centers") or [],
     )
     return total_loss / max(1, total_n), pred
 
 
-def _save_best(path: Path, model, config, vocab, epoch, val_metrics) -> None:
+def _save_best(path: Path, model, config, vocab, epoch, val_metrics, feature_scaler_dict=None) -> None:
     state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     payload = {
         "model_state": state,
         "config": config,
         "vocab": vocab,
+        "feature_scaler": feature_scaler_dict,
         "epoch": int(epoch),
         "val_metrics": val_metrics,
     }
@@ -745,17 +1023,46 @@ def _restore_rng_state(state) -> None:
             torch.set_rng_state(state["torch"])
         if "cuda" in state and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(state["cuda"])
-    except Exception as e:  # e.g. resuming on a different device count
+    except Exception as e:
         print(f"[warn] could not restore RNG state (continuing): {e}")
 
 
-def _save_full_checkpoint(path: Path, model, optimizer, scheduler, scaler, epoch, best_metric, best_epoch, history, val_metrics, config, vocab, monitor, patience_counter: int = 0, best_val_metrics: Optional[dict] = None) -> None:
+def _save_full_checkpoint(
+    path: Path,
+    model,
+    optimizer,
+    scheduler,
+    scaler,
+    epoch: int,
+    best_metric,
+    best_epoch,
+    history,
+    val_metrics,
+    config,
+    vocab,
+    monitor,
+    patience_counter: int = 0,
+    best_val_metrics: Optional[dict] = None,
+    feature_scaler_dict: Optional[dict] = None,
+    in_epoch: bool = False,
+    epoch_order: Optional[List[int]] = None,
+    epoch_samples_seen: int = 0,
+    running_loss: float = 0.0,
+    seen: int = 0,
+    global_optim_step: int = 0,
+) -> None:
     payload = {
         "model_state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         "optimizer_state": optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
         "scaler_state": scaler.state_dict() if scaler is not None else None,
         "epoch": int(epoch),
+        "in_epoch": bool(in_epoch),
+        "epoch_order": list(epoch_order) if epoch_order is not None else None,
+        "epoch_samples_seen": int(epoch_samples_seen),
+        "running_loss": float(running_loss),
+        "seen": int(seen),
+        "global_optim_step": int(global_optim_step),
         "best_metric": best_metric,
         "best_epoch": best_epoch,
         "best_val_metrics": best_val_metrics,
@@ -766,26 +1073,20 @@ def _save_full_checkpoint(path: Path, model, optimizer, scheduler, scaler, epoch
         "val_metrics": val_metrics,
         "config": config,
         "vocab": vocab,
+        "feature_scaler": feature_scaler_dict,
     }
     save_checkpoint(payload, path)
 
 
-def _copy_to_backup(out_dir: Path, backup_dir: Optional[str], files: List[str]) -> None:
-    if not backup_dir:
-        return
-    import shutil
-
-    bdir = ensure_dir(backup_dir)
-    for name in files:
-        src = out_dir / name
-        if src.exists():
-            try:
-                shutil.copy2(src, bdir / name)
-            except Exception as e:  # pragma: no cover - backup should never crash training
-                print(f"[warn] backup failed for {name}: {e}")
-
-
-def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List[str]], out_dir: Path) -> None:
+def _run_neural(
+    args,
+    cfg: dict,
+    meta: dict,
+    splits: dict,
+    texts: Dict[str, List[str]],
+    out_dir: Path,
+    raw_train_questions: List[str],
+) -> None:
     task = args.task
     K = int(meta["num_classes"])
     device = get_device(args.device)
@@ -793,50 +1094,79 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
         raise SystemExit(
             "CUDA 不可用：当前 PyTorch 是 CPU-only 构建（或 CUDA 驱动不可用）。\n"
             "本地 GPU 训练请先运行： .venv/Scripts/python.exe scripts/local_env.py --install_cuda\n"
-            "或改用 CPU： --device cpu（Transformer 阶段会非常慢）。"
+            "Colab 请在“代码执行程序 -> 更改运行时类型”选择 GPU；或改用 --device cpu。"
         )
+    amp, amp_dtype, use_scaler = _resolve_amp(device, bool(args.amp), args.amp_dtype, args.encoder_name)
     if device.type == "cuda":
         try:
             free_b, total_b = torch.cuda.mem_get_info()
+            dtype_label = str(amp_dtype).replace("torch.", "") if amp else "fp32"
             print(
                 f"[gpu] {torch.cuda.get_device_name(0)} | VRAM {total_b / 1e9:.1f} GB"
-                f" | free {free_b / 1e9:.1f} GB | AMP={'on' if args.amp else 'off'}"
+                f" | free {free_b / 1e9:.1f} GB | AMP={dtype_label} | grad_accum={args.grad_accum_steps}"
             )
         except Exception:
             pass
     set_seed(args.seed)
-    amp = bool(args.amp and device.type == "cuda")
 
     train_df, val_df, test_df = splits["train"], splits["val"], splits["test"]
     y_train = _targets(train_df, task)
     y_val = _targets(val_df, task)
     y_test = _targets(test_df, task)
 
+    use_psych = bool(args.use_psych_features and args.model in ("ms_attn_net", "qdp_transformer"))
+    feature_scaler_dict: Optional[dict] = None
+    feat_train = feat_val = feat_test = None
+    if use_psych:
+        t_feat = time.time()
+        raw_train_f = _extract_features_df(train_df, args.input_mode)
+        raw_val_f = _extract_features_df(val_df, args.input_mode)
+        raw_test_f = _extract_features_df(test_df, args.input_mode)
+        f_scaler = FeatureScaler().fit(raw_train_f)
+        feat_train = f_scaler.transform(raw_train_f)
+        feat_val = f_scaler.transform(raw_val_f)
+        feat_test = f_scaler.transform(raw_test_f)
+        feature_scaler_dict = f_scaler.to_dict()
+        print(f"[features] extracted {feat_train.shape[1]} psychometric features in {format_seconds(time.time() - t_feat)}")
+
+    use_aux_ordinal = bool(
+        args.model in ("ms_attn_net", "qdp_transformer")
+        and task == "regression"
+        and K > 1
+        and float(args.aux_ordinal_weight) > 0.0
+    )
+    aux_train = train_df["class_label"].astype(np.int64).values if use_aux_ordinal else None
+
     model_kwargs: dict
     tokenizer_name = None
     encoder_name = None
-    if args.model in ("bilstm", "bilstm_attn"):
+    train_collate = None
+    if args.model in ("bilstm", "bilstm_attn", "ms_attn_net"):
         vocab = build_vocab(texts["train"], max_size=int(args.max_vocab), min_freq=int(args.min_freq))
 
-        # Build (ids, label) pairs by split
-        def make_pairs(txts, ys):
-            return [(encode_text(t, vocab, max_len=int(args.max_len)), float(y)) for t, y in zip(txts, ys)]
+        def make_pairs(txts, ys, feats=None, aux=None):
+            out_pairs = []
+            for i, (t, y) in enumerate(zip(txts, ys)):
+                ids = encode_text(t, vocab, max_len=int(args.max_len))
+                if feats is None and aux is None:
+                    out_pairs.append((ids, float(y)))
+                else:
+                    f_i = feats[i] if feats is not None else None
+                    a_i = int(aux[i]) if aux is not None else None
+                    out_pairs.append((ids, float(y), f_i, a_i))
+            return out_pairs
 
-        train_pairs = make_pairs(texts["train"], y_train)
-        val_pairs = make_pairs(texts["val"], y_val)
-        test_pairs = make_pairs(texts["test"], y_test)
-        train_loader = DataLoader(
-            train_pairs, batch_size=int(args.batch_size), shuffle=True,
-            collate_fn=collate_lstm, num_workers=int(args.num_workers),
-            pin_memory=device.type == "cuda",
-        )
+        train_ds = make_pairs(texts["train"], y_train, feat_train, aux_train)
+        val_ds = make_pairs(texts["val"], y_val, feat_val, None)
+        test_ds = make_pairs(texts["test"], y_test, feat_test, None)
+        train_collate = collate_lstm
         val_loader = DataLoader(
-            val_pairs, batch_size=int(args.batch_size), shuffle=False,
+            val_ds, batch_size=int(args.batch_size), shuffle=False,
             collate_fn=collate_lstm, num_workers=int(args.num_workers),
             pin_memory=device.type == "cuda",
         )
         test_loader = DataLoader(
-            test_pairs, batch_size=int(args.batch_size), shuffle=False,
+            test_ds, batch_size=int(args.batch_size), shuffle=False,
             collate_fn=collate_lstm, num_workers=int(args.num_workers),
             pin_memory=device.type == "cuda",
         )
@@ -849,9 +1179,14 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
             "num_classes": K,
             "task": task,
             "pad_id": 0,
-            "use_attention": bool(args.model == "bilstm_attn"),
         }
-    elif args.model == "transformer":
+        if args.model in ("bilstm", "bilstm_attn"):
+            model_kwargs["use_attention"] = bool(args.model == "bilstm_attn")
+        else:
+            model_kwargs["num_features"] = NUM_PSYCH_FEATURES if use_psych else 0
+            model_kwargs["use_psych_features"] = use_psych
+            model_kwargs["aux_ordinal"] = use_aux_ordinal
+    elif args.model in ("transformer", "qdp_transformer"):
         from models.transformer_model import tokenize_texts
 
         vocab = None
@@ -864,12 +1199,24 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
         test_ids, test_mask = tokenize_texts(texts["test"], encoder_name, int(args.max_len))
         print(f"[tokenize] done in {format_seconds(time.time() - t_tok)}")
         label_dtype = torch.float32 if task == "regression" else torch.long
-        train_ds = TensorDataset(train_ids, train_mask, torch.tensor(y_train, dtype=label_dtype))
-        val_ds = TensorDataset(val_ids, val_mask, torch.tensor(y_val, dtype=label_dtype))
-        test_ds = TensorDataset(test_ids, test_mask, torch.tensor(y_test, dtype=label_dtype))
-        train_loader = DataLoader(
-            train_ds, batch_size=int(args.batch_size), shuffle=True,
-            num_workers=int(args.num_workers), pin_memory=device.type == "cuda",
+        train_ds = _TransformerDataset(
+            train_ids,
+            train_mask,
+            torch.tensor(y_train, dtype=label_dtype),
+            features=torch.from_numpy(feat_train) if feat_train is not None else None,
+            aux_labels=torch.tensor(aux_train, dtype=torch.long) if aux_train is not None else None,
+        )
+        val_ds = _TransformerDataset(
+            val_ids,
+            val_mask,
+            torch.tensor(y_val, dtype=label_dtype),
+            features=torch.from_numpy(feat_val) if feat_val is not None else None,
+        )
+        test_ds = _TransformerDataset(
+            test_ids,
+            test_mask,
+            torch.tensor(y_test, dtype=label_dtype),
+            features=torch.from_numpy(feat_test) if feat_test is not None else None,
         )
         val_loader = DataLoader(
             val_ds, batch_size=int(args.batch_size), shuffle=False,
@@ -885,23 +1232,45 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
             "task": task,
             "dropout": float(args.dropout),
         }
+        if args.model == "qdp_transformer":
+            model_kwargs["num_features"] = NUM_PSYCH_FEATURES if use_psych else 0
+            model_kwargs["use_psych_features"] = use_psych
+            model_kwargs["aux_ordinal"] = use_aux_ordinal
+            model_kwargs["grad_checkpointing"] = bool(args.grad_checkpointing and device.type == "cuda")
     else:
         raise ValueError(f"Unsupported neural model: {args.model}")
 
+    # Primary & auxiliary losses
+    aux_criterion = None
     if task == "regression":
-        if args.reg_loss == "mse":
+        if float(args.rank_loss_weight) > 0.0:
+            criterion = DifficultyRegressionLoss(
+                reg_loss=args.reg_loss, rank_loss_weight=float(args.rank_loss_weight)
+            )
+        elif args.reg_loss == "mse":
             criterion = _SigmoidLoss(nn.MSELoss())
         elif args.reg_loss == "bce":
             criterion = nn.BCEWithLogitsLoss()
         else:
-            criterion = _SigmoidLoss(nn.SmoothL1Loss(beta=0.1))
+            criterion = _SigmoidLoss(nn.SmoothL1Loss(beta=0.08))
+        if use_aux_ordinal:
+            pos_w_aux = compute_ordinal_pos_weights(train_df["class_label"].astype(int).values, K)
+            aux_criterion = BalancedOrdinalLoss(K, pos_weight=pos_w_aux, drps_weight=0.2)
     elif task == "classification":
         weight = None
         if args.class_weight:
             weight = compute_class_weights(train_df["class_label"].astype(int).values, K).to(device)
         criterion = nn.CrossEntropyLoss(weight=weight, label_smoothing=float(args.label_smoothing))
     else:
-        criterion = CoralLoss(K)
+        if args.ordinal_balanced or float(args.drps_weight) > 0.0:
+            pos_w = (
+                compute_ordinal_pos_weights(train_df["class_label"].astype(int).values, K)
+                if args.ordinal_balanced
+                else None
+            )
+            criterion = BalancedOrdinalLoss(K, pos_weight=pos_w, drps_weight=float(args.drps_weight))
+        else:
+            criterion = CoralLoss(K)
 
     config = _build_config(
         args,
@@ -919,6 +1288,7 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
                 "reg_loss": args.reg_loss if task == "regression" else None,
                 "class_weight": bool(args.class_weight),
                 "label_smoothing": float(args.label_smoothing),
+                "use_psych_features": use_psych,
             },
         },
     )
@@ -932,10 +1302,26 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
         f"splits={ {k: len(v) for k, v in splits.items()} }"
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
-    total_steps = max(1, int(args.epochs) * len(train_loader))
-    scheduler = make_linear_scheduler(optimizer, total_steps, warmup_ratio=float(args.warmup_ratio))
-    scaler = _make_grad_scaler(amp)
+    if args.model == "qdp_transformer" and hasattr(model, "get_llrd_param_groups"):
+        param_groups = model.get_llrd_param_groups(
+            base_lr=float(args.lr),
+            weight_decay=float(args.weight_decay),
+            llrd=float(args.llrd),
+            head_lr_mult=float(args.head_lr_mult),
+        )
+        optimizer = torch.optim.AdamW(param_groups)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
+
+    accum_steps = max(1, int(args.grad_accum_steps))
+    batches_per_epoch = max(1, math.ceil(len(train_ds) / int(args.batch_size)))
+    optim_steps_per_epoch = max(1, math.ceil(batches_per_epoch / accum_steps))
+    total_steps = max(1, int(args.epochs) * optim_steps_per_epoch)
+    if args.scheduler == "cosine":
+        scheduler = make_cosine_scheduler(optimizer, total_steps, warmup_ratio=float(args.warmup_ratio))
+    else:
+        scheduler = make_linear_scheduler(optimizer, total_steps, warmup_ratio=float(args.warmup_ratio))
+    scaler = _make_grad_scaler(use_scaler)
 
     monitor = args.monitor
     higher_better = is_higher_better(monitor)
@@ -945,6 +1331,13 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
     best_epoch = None
     best_val_metrics = None
     patience_counter = 0
+    resume_mid_epoch = False
+    resume_epoch_order: Optional[List[int]] = None
+    resume_epoch_samples_seen = 0
+    resume_running_loss = 0.0
+    resume_seen = 0
+    global_optim_step = 0
+
     ckpt_path = out_dir / "checkpoint.pt"
     best_path = out_dir / "best_model.pt"
     if args.resume and ckpt_path.exists():
@@ -962,15 +1355,16 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
                 _discard_training_state(out_dir)
                 ckpt = None
         except Exception as e:
-            print(f"[warn] could not load checkpoint {ckpt_path} ({e}); "
-                  "discarding old checkpoint and starting this run from scratch.")
+            print(
+                f"[warn] could not load checkpoint {ckpt_path} ({e}); "
+                "discarding old checkpoint and starting this run from scratch."
+            )
             _discard_training_state(out_dir)
             ckpt = None
         if ckpt is not None:
             model.load_state_dict(ckpt["model_state"])
             if ckpt.get("optimizer_state"):
                 optimizer.load_state_dict(ckpt["optimizer_state"])
-                # Ensure optimizer state tensors live on the current device (CPU/GPU resume).
                 for state in optimizer.state.values():
                     for key, value in list(state.items()):
                         if torch.is_tensor(value):
@@ -983,115 +1377,267 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
                 except Exception:
                     pass
             _restore_rng_state(ckpt.get("rng_state"))
-            start_epoch = int(ckpt.get("epoch", 0)) + 1
+            in_epoch = bool(ckpt.get("in_epoch", False))
+            if in_epoch and ckpt.get("epoch_order") is not None:
+                start_epoch = int(ckpt.get("epoch", 1))
+                resume_mid_epoch = True
+                resume_epoch_order = list(ckpt["epoch_order"])
+                resume_epoch_samples_seen = int(ckpt.get("epoch_samples_seen", 0))
+                resume_running_loss = float(ckpt.get("running_loss", 0.0))
+                resume_seen = int(ckpt.get("seen", 0))
+            else:
+                start_epoch = int(ckpt.get("epoch", 0)) + 1
+            global_optim_step = int(ckpt.get("global_optim_step", 0))
             best_metric = ckpt.get("best_metric")
             best_epoch = ckpt.get("best_epoch")
             history = ckpt.get("history", [])
-            # ``val_metrics`` is the LAST epoch's validation metrics; the best epoch's
-            # metrics are stored separately as ``best_val_metrics`` (fallback for old
-            # checkpoints: they are overwritten from best_model.pt after training below).
             best_val_metrics = ckpt.get("best_val_metrics") or ckpt.get("val_metrics")
             patience_counter = int(ckpt.get("patience_counter", 0))
-            print(f"[resume] from epoch {start_epoch - 1}; best_epoch={best_epoch} best_{monitor}={best_metric}")
+            if ckpt.get("feature_scaler") is not None:
+                feature_scaler_dict = ckpt.get("feature_scaler")
+            if resume_mid_epoch:
+                print(
+                    f"[resume] mid-epoch at epoch {start_epoch} ({resume_epoch_samples_seen}/{len(train_ds)} samples); "
+                    f"best_epoch={best_epoch} best_{monitor}={best_metric}"
+                )
+            else:
+                print(f"[resume] from epoch {start_epoch - 1}; best_epoch={best_epoch} best_{monitor}={best_metric}")
+
+    # Graceful preemption handler (Colab SIGTERM / Ctrl+C saves mid-epoch checkpoint before exiting)
+    stop_requested = False
+    prev_sigterm = None
+    prev_sigint = None
+
+    def _on_signal(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+        print(f"\n[signal] received signal {signum}; will checkpoint cleanly at next step and exit.")
+
+    try:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_signal)
+    except Exception:
+        prev_sigterm = None
+    try:
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        prev_sigint = None
 
     t_start = time.time()
+    last_save_ts = time.time()
     epochs_ran = 0
-    for epoch in range(start_epoch, int(args.epochs) + 1):
-        if args.patience and patience_counter >= int(args.patience):
-            # Early stopping already ended training before the interruption. Do not
-            # train extra epochs on resume (increase --patience to intentionally extend).
-            print(f"[early stop] patience ({patience_counter}/{int(args.patience)}) already exhausted in checkpoint; "
-                  "skipping remaining epochs and moving to test evaluation.")
-            break
-        t_epoch = time.time()
-        model.train()
-        running_loss = 0.0
-        seen = 0
-        for batch in train_loader:
-            input_ids, attention_mask, labels = _unpack_batch(batch, device)
-            optimizer.zero_grad(set_to_none=True)
-            with _autocast_ctx(amp):
-                logits = model(input_ids=input_ids, attention_mask=attention_mask)
-                loss = _calc_loss(task, criterion, logits, labels)
-            if amp and scaler is not None:
-                scaler.scale(loss).backward()
-                if args.grad_clip and args.grad_clip > 0:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
-                scaler.step(optimizer)
-                scaler.update()
+    try:
+        for epoch in range(start_epoch, int(args.epochs) + 1):
+            if args.patience and patience_counter >= int(args.patience):
+                print(
+                    f"[early stop] patience ({patience_counter}/{int(args.patience)}) already exhausted in checkpoint; "
+                    "skipping remaining epochs and moving to test evaluation."
+                )
+                break
+            t_epoch = time.time()
+            model.train()
+
+            if resume_mid_epoch and resume_epoch_order is not None and len(resume_epoch_order) == len(train_ds):
+                epoch_order = resume_epoch_order
+                start_sample_idx = min(resume_epoch_samples_seen, len(train_ds))
+                running_loss = resume_running_loss
+                seen = resume_seen
+                resume_mid_epoch = False
             else:
-                loss.backward()
-                if args.grad_clip and args.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
-                optimizer.step()
-            if scheduler is not None:
-                scheduler.step()
-            bs = int(labels.shape[0])
-            running_loss += float(loss.item()) * bs
-            seen += bs
-        train_loss = running_loss / max(1, seen)
+                epoch_order = np.random.permutation(len(train_ds)).tolist()
+                start_sample_idx = 0
+                running_loss = 0.0
+                seen = 0
 
-        val_loss, val_pred = _run_eval(model, val_loader, device, task, criterion, amp, meta)
-        val_metrics = _task_metrics(task, val_df, val_pred, meta)
-        if monitor not in val_metrics:
-            raise SystemExit(f"Monitor metric '{monitor}' not found. Available: {sorted(val_metrics)}")
-        val_metric = float(val_metrics[monitor])
+            remaining_indices = epoch_order[start_sample_idx:]
+            if remaining_indices:
+                epoch_ds = Subset(train_ds, remaining_indices)
+                loader_kwargs = {
+                    "batch_size": int(args.batch_size),
+                    "shuffle": False,
+                    "num_workers": int(args.num_workers),
+                    "pin_memory": device.type == "cuda",
+                }
+                if train_collate is not None:
+                    loader_kwargs["collate_fn"] = train_collate
+                epoch_loader = DataLoader(epoch_ds, **loader_kwargs)
+                n_batches = len(epoch_loader)
+                optimizer.zero_grad(set_to_none=True)
 
-        lr_now = float(optimizer.param_groups[0]["lr"])
-        row = {
-            "epoch": epoch,
-            "lr": lr_now,
-            "train_loss": float(train_loss),
-            "val_loss": float(val_loss),
-            "epoch_time_sec": float(time.time() - t_epoch),
-        }
-        for k, v in val_metrics.items():
-            row[f"val_{k}"] = float(v)
-        history.append(row)
-        epochs_ran += 1
+                for b_idx, batch in enumerate(epoch_loader):
+                    input_ids, attention_mask, labels, features, aux_labels = _unpack_batch(batch, device)
+                    with _autocast_ctx(amp, amp_dtype):
+                        logits = _forward_model(model, input_ids, attention_mask, features)
+                        loss = _calc_loss(task, criterion, logits, labels)
+                        if aux_criterion is not None and aux_labels is not None:
+                            aux_logits = getattr(model, "last_aux_logits", None)
+                            if aux_logits is not None:
+                                loss = loss + float(args.aux_ordinal_weight) * aux_criterion(aux_logits, aux_labels)
+                    loss_scaled = loss / float(accum_steps)
+                    if amp and scaler is not None:
+                        scaler.scale(loss_scaled).backward()
+                    else:
+                        loss_scaled.backward()
 
-        improved = (
-            best_metric is None
-            or (higher_better and val_metric > float(best_metric) + 1e-12)
-            or ((not higher_better) and val_metric < float(best_metric) - 1e-12)
-        )
-        if improved:
-            best_metric = val_metric
-            best_epoch = epoch
-            best_val_metrics = val_metrics
-            patience_counter = 0
-            _save_best(best_path, model, config, vocab, epoch, val_metrics)
-        else:
-            patience_counter += 1
+                    bs = int(labels.shape[0])
+                    running_loss += float(loss.item()) * bs
+                    seen += bs
 
-        atomic_write_dataframe(pd.DataFrame(history), out_dir / "history.csv", index=False, encoding="utf-8")
-        plot_loss_curve(
-            history,
-            out_dir / "loss_curve.png",
-            title=f"{args.dataset} / {args.model} / {task} / seed{args.seed}",
-        )
-        if args.save_full_checkpoint:
-            _save_full_checkpoint(
-                ckpt_path, model, optimizer, scheduler, scaler, epoch, best_metric, best_epoch,
-                history, val_metrics, config, vocab, monitor, patience_counter=patience_counter,
-                best_val_metrics=best_val_metrics,
+                    is_last_batch = (b_idx + 1) == n_batches
+                    is_accum_boundary = ((b_idx + 1) % accum_steps == 0) or is_last_batch
+                    if is_accum_boundary:
+                        if amp and scaler is not None:
+                            if args.grad_clip and args.grad_clip > 0:
+                                scaler.unscale_(optimizer)
+                                torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
+                            scaler.step(optimizer)
+                            scaler.update()
+                        else:
+                            if args.grad_clip and args.grad_clip > 0:
+                                torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
+                            optimizer.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        if scheduler is not None:
+                            scheduler.step()
+                        global_optim_step += 1
+
+                        if not is_last_batch:
+                            step_due = args.save_every_steps > 0 and (global_optim_step % int(args.save_every_steps) == 0)
+                            time_due = args.save_every_minutes > 0 and ((time.time() - last_save_ts) >= float(args.save_every_minutes) * 60.0)
+                            if stop_requested or step_due or time_due:
+                                if args.save_full_checkpoint:
+                                    _save_full_checkpoint(
+                                        ckpt_path,
+                                        model,
+                                        optimizer,
+                                        scheduler,
+                                        scaler,
+                                        epoch=epoch,
+                                        best_metric=best_metric,
+                                        best_epoch=best_epoch,
+                                        history=history,
+                                        val_metrics=best_val_metrics,
+                                        config=config,
+                                        vocab=vocab,
+                                        monitor=monitor,
+                                        patience_counter=patience_counter,
+                                        best_val_metrics=best_val_metrics,
+                                        feature_scaler_dict=feature_scaler_dict,
+                                        in_epoch=True,
+                                        epoch_order=epoch_order,
+                                        epoch_samples_seen=seen,
+                                        running_loss=running_loss,
+                                        seen=seen,
+                                        global_optim_step=global_optim_step,
+                                    )
+                                    _sync_backup(out_dir, args.backup_dir, ["checkpoint.pt", "config.json"])
+                                last_save_ts = time.time()
+                                print(
+                                    f"[checkpoint] mid-epoch saved: epoch={epoch} samples={seen}/{len(train_ds)} "
+                                    f"step={global_optim_step}"
+                                )
+                                if stop_requested:
+                                    raise SystemExit(130)
+
+            train_loss = running_loss / max(1, seen)
+            val_loss, val_pred = _run_eval(model, val_loader, device, task, criterion, amp, amp_dtype, meta)
+            val_metrics = _task_metrics(task, val_df, val_pred, meta)
+            if monitor not in val_metrics:
+                raise SystemExit(f"Monitor metric '{monitor}' not found. Available: {sorted(val_metrics)}")
+            val_metric = float(val_metrics[monitor])
+
+            lr_now = float(optimizer.param_groups[0]["lr"])
+            row = {
+                "epoch": epoch,
+                "lr": lr_now,
+                "train_loss": float(train_loss),
+                "val_loss": float(val_loss),
+                "epoch_time_sec": float(time.time() - t_epoch),
+            }
+            for k, v in val_metrics.items():
+                row[f"val_{k}"] = float(v)
+            history.append(row)
+            epochs_ran += 1
+
+            improved = (
+                best_metric is None
+                or (higher_better and val_metric > float(best_metric) + 1e-12)
+                or ((not higher_better) and val_metric < float(best_metric) - 1e-12)
             )
-        _copy_to_backup(
-            out_dir,
-            args.backup_dir,
-            ["checkpoint.pt", "best_model.pt", "history.csv", "loss_curve.png"],
-        )
-        print(
-            f"[epoch {epoch:02d}/{args.epochs}] train_loss={train_loss:.4f} val_loss={val_loss:.4f} "
-            f"val_{monitor}={val_metric:.4f} lr={lr_now:.2e} time={format_seconds(time.time() - t_epoch)}"
-            + (" *best*" if improved else "")
-        )
-        if args.patience and patience_counter >= int(args.patience):
-            print(f"[early stop] no improvement in '{monitor}' for {patience_counter} epochs.")
-            break
+            if improved:
+                best_metric = val_metric
+                best_epoch = epoch
+                best_val_metrics = val_metrics
+                patience_counter = 0
+                _save_best(
+                    best_path, model, config, vocab, epoch, val_metrics,
+                    feature_scaler_dict=feature_scaler_dict,
+                )
+            else:
+                patience_counter += 1
 
-    # Restore the best checkpoint for test evaluation.
+            atomic_write_dataframe(pd.DataFrame(history), out_dir / "history.csv", index=False, encoding="utf-8")
+            plot_loss_curve(
+                history,
+                out_dir / "loss_curve.png",
+                title=f"{args.dataset} / {args.model} / {task} / seed{args.seed}",
+            )
+            if args.save_full_checkpoint:
+                _save_full_checkpoint(
+                    ckpt_path,
+                    model,
+                    optimizer,
+                    scheduler,
+                    scaler,
+                    epoch=epoch,
+                    best_metric=best_metric,
+                    best_epoch=best_epoch,
+                    history=history,
+                    val_metrics=val_metrics,
+                    config=config,
+                    vocab=vocab,
+                    monitor=monitor,
+                    patience_counter=patience_counter,
+                    best_val_metrics=best_val_metrics,
+                    feature_scaler_dict=feature_scaler_dict,
+                    in_epoch=False,
+                    epoch_order=None,
+                    epoch_samples_seen=0,
+                    running_loss=0.0,
+                    seen=0,
+                    global_optim_step=global_optim_step,
+                )
+            _sync_backup(
+                out_dir,
+                args.backup_dir,
+                ["checkpoint.pt", "best_model.pt", "history.csv", "loss_curve.png", "config.json"],
+            )
+            last_save_ts = time.time()
+            print(
+                f"[epoch {epoch:02d}/{args.epochs}] train_loss={train_loss:.4f} val_loss={val_loss:.4f} "
+                f"val_{monitor}={val_metric:.4f} lr={lr_now:.2e} time={format_seconds(time.time() - t_epoch)}"
+                + (" *best*" if improved else "")
+            )
+            if stop_requested:
+                print(f"[signal] stopping cleanly after completing epoch {epoch}.")
+                raise SystemExit(130)
+            if args.patience and patience_counter >= int(args.patience):
+                print(f"[early stop] no improvement in '{monitor}' for {patience_counter} epochs.")
+                break
+    finally:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
+        if prev_sigint is not None:
+            try:
+                signal.signal(signal.SIGINT, prev_sigint)
+            except Exception:
+                pass
+
+    # Restore the best checkpoint for val & test evaluation.
     best_loaded = False
     if best_path.exists():
         try:
@@ -1107,8 +1653,6 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
                     raise ValueError(f"shape mismatch for {key}")
             model.load_state_dict(state)
             best_loaded = True
-            # Keep summary metadata consistent with the weights actually evaluated:
-            # always take epoch / val_metrics from the loaded best_model.pt when available.
             payload_metrics = best_payload.get("val_metrics")
             if isinstance(payload_metrics, dict) and payload_metrics:
                 best_val_metrics = payload_metrics
@@ -1122,11 +1666,12 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
         except Exception as e:
             print(f"[warn] could not load best_model.pt ({e}); using current model as fallback best.")
     if not best_loaded:
-        # Defensive fallback: normally best_model.pt is saved on epoch 1, but if an
-        # interrupted/corrupted run lost it, still write a loadable artifact for app/ensemble.
         fallback_epoch = int(best_epoch) if best_epoch is not None else max(1, start_epoch - 1)
         try:
-            _save_best(best_path, model, config, vocab, fallback_epoch, best_val_metrics or {})
+            _save_best(
+                best_path, model, config, vocab, fallback_epoch, best_val_metrics or {},
+                feature_scaler_dict=feature_scaler_dict,
+            )
         except Exception as e:
             print(f"[warn] could not overwrite corrupted best_model.pt ({e}); continuing with current model.")
         if best_val_metrics is None:
@@ -1135,10 +1680,17 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
             best_epoch = fallback_epoch
     model.to(device)
 
-    test_loss, test_pred = _run_eval(model, test_loader, device, task, criterion, amp, meta)
+    _, val_pred_final = _run_eval(model, val_loader, device, task, criterion, amp, amp_dtype, meta)
+    val_pred_df = _prediction_frame(val_df, val_pred_final, meta)
+
+    test_loss, test_pred = _run_eval(model, test_loader, device, task, criterion, amp, amp_dtype, meta)
     test_metrics = _task_metrics(task, test_df, test_pred, meta)
+    unseen_metrics, unseen_n, total_test_n = _compute_unseen_test_metrics(
+        task, raw_train_questions, test_df, test_pred, meta
+    )
     pred_df = _prediction_frame(test_df, test_pred, meta)
     eval_time = time.time() - t_start
+    is_tf = args.model in ("transformer", "qdp_transformer")
     summary_extra = {
         "params": params,
         "best_epoch": best_epoch,
@@ -1149,11 +1701,12 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
         "epochs_ran": int(epochs_ran),
         "test_loss": float(test_loss),
         "split_sizes": {k: int(len(v)) for k, v in splits.items()},
+        "test_metrics_unseen": unseen_metrics,
+        "unseen_test_count": unseen_n,
+        "total_test_count": total_test_n,
         "checkpoint_saved": bool(ckpt_path.exists()),
-        # Transformer runs remove the large optimizer checkpoint right after _SUCCESS.json
-        # is written (unless --keep_final_checkpoint / --no-save_full_checkpoint).
         "checkpoint_removed_after_completion": bool(
-            args.model == "transformer" and args.save_full_checkpoint and not args.keep_final_checkpoint
+            is_tf and args.save_full_checkpoint and not args.keep_final_checkpoint
         ),
     }
     _write_outputs(
@@ -1167,24 +1720,30 @@ def _run_neural(args, cfg: dict, meta: dict, splits: dict, texts: Dict[str, List
         loadable_in_app=True,
         config=config,
         val_metrics=best_val_metrics,
+        val_pred_df=val_pred_df,
+        backup_dir=args.backup_dir,
     )
     print(f"[test] " + ", ".join(f"{k}={v:.4f}" for k, v in test_metrics.items()))
-    # A completed run (all outputs + _SUCCESS.json written) never needs the large optimizer
-    # checkpoint for resume again. Removing it frees ~0.8-1.3 GB per Transformer run on
-    # disk (9 runs would otherwise occupy ~10+ GB). Interrupted runs never reach here,
-    # so their checkpoint.pt stays available for --resume.
+    if unseen_metrics is not None and unseen_n < total_test_n:
+        print(
+            f"[test:unseen {unseen_n}/{total_test_n}] "
+            + ", ".join(f"{k}={v:.4f}" for k, v in unseen_metrics.items())
+        )
+
+    # Remove completed-run large optimizer checkpoints for Transformers (both local & backup).
     if (
-        args.model == "transformer"
+        is_tf
         and args.save_full_checkpoint
         and not args.keep_final_checkpoint
-        and ckpt_path.exists()
         and (out_dir / "_SUCCESS.json").exists()
     ):
-        try:
-            ckpt_path.unlink()
-            print(f"[cleanup] removed completed-run optimizer checkpoint to save disk space: {ckpt_path}")
-        except OSError as e:
-            print(f"[warn] could not remove completed-run checkpoint {ckpt_path}: {e}")
+        for target_ckpt in [ckpt_path] + ([Path(args.backup_dir) / "checkpoint.pt"] if args.backup_dir else []):
+            if target_ckpt.exists():
+                try:
+                    target_ckpt.unlink()
+                    print(f"[cleanup] removed completed-run optimizer checkpoint: {target_ckpt}")
+                except OSError as e:
+                    print(f"[warn] could not remove completed-run checkpoint {target_ckpt}: {e}")
     print(f"[done] outputs -> {out_dir} ({format_seconds(eval_time)})")
 
 
@@ -1197,14 +1756,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     resolved = _resolve(args)
     args, cfg, meta, splits = resolved["args"], resolved["cfg"], resolved["meta"], resolved["splits"]
 
-    # Limit / balance data (balance only applies to the training split).
     if args.max_samples:
         splits = {s: _limit_df(df, int(args.max_samples), int(args.seed)) for s, df in splits.items()}
     else:
         splits = {s: df.reset_index(drop=True) for s, df in splits.items()}
-    if args.balance_train and args.model not in ("mean", "tfidf_ridge", "tfidf_logreg"):
-        splits["train"] = _balance_df(splits["train"], int(args.seed))
-    elif args.balance_train:
+    raw_train_questions = splits["train"]["question"].astype(str).tolist()
+    if args.balance_train:
         splits["train"] = _balance_df(splits["train"], int(args.seed))
 
     texts = {s: _make_texts(splits[s], args.input_mode) for s in splits}
@@ -1218,24 +1775,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         out_dir = ROOT / "saved_models" / args.dataset / run_name
     out_dir = ensure_dir(out_dir)
 
-    print(f"[config] out_dir={out_dir} mode={args.input_mode} balance_train={args.balance_train} max_samples={args.max_samples}")
+    print(
+        f"[config] out_dir={out_dir} mode={args.input_mode} balance_train={args.balance_train} "
+        f"max_samples={args.max_samples} backup_dir={args.backup_dir}"
+    )
 
-    # Completed runs must never be retrained (unless the user chooses a new out_dir or --force).
-    if args.resume and is_run_complete(out_dir):
-        print(f"[skip] {out_dir} already finished. Completed runs are not retrained.")
-        return 0
+    if args.resume:
+        if is_run_complete(out_dir):
+            print(f"[skip] {out_dir} already finished. Completed runs are not retrained.")
+            return 0
+        if args.backup_dir and is_run_complete(Path(args.backup_dir)):
+            print(f"[skip] backup_dir {args.backup_dir} already finished. Completed runs are not retrained.")
+            return 0
+        _restore_from_backup(out_dir, args.backup_dir)
 
-    # Prepare the output directory for either an interrupted resume or a fresh run.
     resume_ckpt_exists = bool(args.resume and (out_dir / "checkpoint.pt").exists())
     if resume_ckpt_exists:
-        # Keep checkpoint.pt / best_model.pt / history.csv / loss_curve.png for resuming;
-        # only remove final outputs (they will be rewritten after test evaluation).
-        stale_files = ["_SUCCESS.json", "metrics.json", "predictions_test.csv", "model_card.json"]
+        stale_files = ["_SUCCESS.json", "metrics.json", "predictions_val.csv", "predictions_test.csv", "model_card.json"]
     else:
-        # Fresh run (or resume without a checkpoint): remove all known outputs from any
-        # previous attempt so a crash cannot leave a stale checkpoint/completion marker.
         stale_files = [
-            "_SUCCESS.json", "metrics.json", "predictions_test.csv", "model_card.json",
+            "_SUCCESS.json", "metrics.json", "predictions_val.csv", "predictions_test.csv", "model_card.json",
             "checkpoint.pt", "best_model.pt", "history.csv", "loss_curve.png",
             "config.json", "baseline_model.joblib", "baseline.json",
         ]
@@ -1249,15 +1808,15 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         if args.model in ("mean", "tfidf_ridge", "tfidf_logreg"):
-            _run_baseline(args, meta, splits, texts, out_dir)
+            _run_baseline(args, meta, splits, texts, out_dir, raw_train_questions)
         else:
-            _run_neural(args, cfg, meta, splits, texts, out_dir)
+            _run_neural(args, cfg, meta, splits, texts, out_dir, raw_train_questions)
     except RuntimeError as e:
         msg = str(e).lower()
         if "out of memory" in msg or "cuda error" in msg:
             print(
-                "[hint] GPU 运行失败（显存不足或 CUDA 错误）：请降低 --batch_size（如 8 或 4）或 --max_len 后"
-                "重新运行同一命令；未完成的 run 会按新配置自动从 epoch 1 重新开始，其余已完成 run 不受影响。"
+                "[hint] GPU 运行失败（显存不足或 CUDA 错误）：请降低 --batch_size（如 8 或 4）、增加 --grad_accum_steps "
+                "或减小 --max_len 后重新运行同一命令；未完成的 run 会按新配置自动重跑，其余已完成 run 自动跳过。"
             )
         raise
     return 0
