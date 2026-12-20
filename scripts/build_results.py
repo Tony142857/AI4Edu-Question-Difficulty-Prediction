@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -36,8 +38,12 @@ MODEL_ORDER = [
     "tfidf_logreg",
     "bilstm",
     "bilstm_attn",
+    "ms_attn_net_nopsych",
+    "ms_attn_net_nomtl",
     "ms_attn_net",
     "transformer",
+    "qdp_transformer_nopsych",
+    "qdp_transformer_nomtl",
     "qdp_transformer",
 ]
 
@@ -68,11 +74,45 @@ def _sort_key(row):
     return (dsi, tki, mdi, str(row.get("input_mode", "")))
 
 
+def _resolve_model_variant(base_model: str, run_name: str, cfg: dict) -> tuple[str, bool]:
+    """Separate ablation variants (nopsych / nomtl) from full base model rows."""
+    base = str(base_model or "")
+    run_lower = f"_{str(run_name or '').lower()}_"
+    tags: List[str] = []
+    mkw = cfg.get("model_kwargs") if isinstance(cfg, dict) else None
+    if "_nopsych_" in run_lower or (
+        base in ("ms_attn_net", "qdp_transformer")
+        and isinstance(mkw, dict)
+        and mkw.get("use_psych_features") is False
+    ):
+        tags.append("nopsych")
+    if "_nomtl_" in run_lower:
+        tags.append("nomtl")
+    if tags:
+        return f"{base}_{'_'.join(tags)}", True
+    return base, False
+
+
+def _iter_metrics_paths(runs_dir: Path) -> List[Path]:
+    """Walk runs_dir without descending into hidden dirs or inside run leaf folders."""
+    found: List[Path] = []
+    if not runs_dir.exists():
+        return found
+    for dirpath, dirnames, filenames in os.walk(runs_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        if "metrics.json" in filenames:
+            found.append(Path(dirpath) / "metrics.json")
+            dirnames.clear()
+    found.sort()
+    return found
+
+
 def load_runs(runs_dir: Path) -> List[dict]:
     runs = []
     if not runs_dir.exists():
         return runs
-    for metrics_path in sorted(runs_dir.rglob("metrics.json")):
+    metrics_paths = _iter_metrics_paths(runs_dir)
+    for metrics_path in metrics_paths:
         run_dir = metrics_path.parent
         if not is_run_complete(run_dir):
             print(f"[skip] incomplete run (needs resume): {run_dir}")
@@ -82,12 +122,23 @@ def load_runs(runs_dir: Path) -> List[dict]:
         except Exception as e:
             print(f"[warn] cannot read {metrics_path}: {e}")
             continue
+        cfg: dict = {}
+        cfg_path = run_dir / "config.json"
+        if cfg_path.exists():
+            try:
+                cfg = read_json(cfg_path)
+            except Exception:
+                cfg = {}
+        base_model = m.get("model")
+        variant_model, is_ablation = _resolve_model_variant(str(base_model or ""), run_dir.name, cfg)
         rec = {
             "run": run_dir.name,
             "run_dir": str(run_dir),
             "dataset": m.get("dataset"),
             "task": m.get("task"),
-            "model": m.get("model"),
+            "model": variant_model,
+            "base_model": base_model,
+            "_is_ablation": is_ablation,
             "input_mode": m.get("input_mode"),
             "seed": m.get("seed"),
             "params": m.get("params"),
@@ -97,16 +148,11 @@ def load_runs(runs_dir: Path) -> List[dict]:
             "test_metrics_unseen": m.get("test_metrics_unseen"),
             "unseen_test_count": m.get("unseen_test_count"),
             "total_test_count": m.get("total_test_count"),
+            "_config": cfg,
         }
         metrics = m.get("test_metrics") or {}
         for k, v in metrics.items():
             rec[k] = v
-        cfg_path = run_dir / "config.json"
-        if cfg_path.exists():
-            try:
-                rec["_config"] = read_json(cfg_path)
-            except Exception:
-                rec["_config"] = {}
         runs.append(rec)
     return runs
 
@@ -230,25 +276,80 @@ def _primary_md(df_mean: pd.DataFrame) -> str:
     return "\n".join(lines)
 
 
-def _load_sorted_preds(items: List[dict], fname: str) -> Optional[List[pd.DataFrame]]:
+def _load_sorted_preds(
+    items: List[dict],
+    fname: str,
+    pred_cache: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
+) -> Optional[List[pd.DataFrame]]:
     dfs = []
     for item in sorted(items, key=lambda x: x.get("seed", 0)):
         p = Path(item["run_dir"]) / fname
+        key = str(p)
+        if pred_cache is not None and key in pred_cache:
+            cached = pred_cache[key]
+            if cached is None:
+                return None
+            dfs.append(cached)
+            continue
         if not p.exists():
+            if pred_cache is not None:
+                pred_cache[key] = None
             return None
         try:
             df = pd.read_csv(p, dtype={"id": str})
         except Exception:
+            if pred_cache is not None:
+                pred_cache[key] = None
             return None
         if "id" not in df.columns or "y_true_label" not in df.columns or "y_true_class" not in df.columns:
+            if pred_cache is not None:
+                pred_cache[key] = None
             return None
-        dfs.append(df.sort_values("id").reset_index(drop=True))
+        sorted_df = df.sort_values("id").reset_index(drop=True)
+        if pred_cache is not None:
+            pred_cache[key] = sorted_df
+        dfs.append(sorted_df)
     if not dfs:
         return None
     ids0 = dfs[0]["id"].tolist()
     if any(df["id"].tolist() != ids0 for df in dfs[1:]):
         return None
     return dfs
+
+
+def _fast_ord_objective_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    num_classes: int,
+    qwk_weights: Optional[np.ndarray] = None,
+) -> tuple[float, float, float]:
+    """Vectorized NumPy (macro_f1, qwk, ordinal_mae) matching compute_classification_metrics."""
+    yt = np.asarray(y_true, dtype=np.int64)
+    yp = np.asarray(y_pred, dtype=np.int64)
+    K = int(num_classes)
+    if yt.size == 0 or K <= 0:
+        return 0.0, 0.0, 0.0
+    cm = np.bincount(yt * K + yp, minlength=K * K).reshape(K, K).astype(np.float64)
+    tp = np.diag(cm)
+    support = cm.sum(axis=1)
+    pred_cnt = cm.sum(axis=0)
+    denom = support + pred_cnt
+    f1_per_cls = np.where(denom > 0.0, 2.0 * tp / np.maximum(denom, 1.0), 0.0)
+    macro_f1 = float(f1_per_cls.mean())
+    if K > 1:
+        if qwk_weights is None:
+            idx = np.arange(K, dtype=np.float64)
+            W = ((idx[:, None] - idx[None, :]) ** 2) / float((K - 1) ** 2)
+        else:
+            W = qwk_weights
+        total = cm.sum()
+        expected = np.outer(support, pred_cnt) / max(total, 1.0)
+        denom_q = float((W * expected).sum())
+        qwk = (1.0 - float((W * cm).sum()) / denom_q) if denom_q > 1e-12 else 0.0
+    else:
+        qwk = 0.0
+    ordinal_mae = float(np.abs(yt - yp).mean())
+    return macro_f1, qwk, ordinal_mae
 
 
 def _average_seed_predictions(dfs: List[pd.DataFrame], task: str, num_classes: int, centers: list) -> Optional[dict]:
@@ -274,26 +375,28 @@ def _average_seed_predictions(dfs: List[pd.DataFrame], task: str, num_classes: i
     return None
 
 
-def compute_ensembles(runs: List[dict], results_dir: Path) -> Optional[pd.DataFrame]:
+def compute_ensembles(
+    runs: List[dict],
+    results_dir: Path,
+    pred_cache: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
+) -> Optional[pd.DataFrame]:
     """Average predictions of multiple seeds for the same config when available."""
     grouped: Dict[tuple, List[dict]] = {}
     for r in runs:
-        pred_path = Path(r["run_dir"]) / "predictions_test.csv"
-        if not pred_path.exists():
-            continue
         key = (r["dataset"], r["task"], r["model"], r["input_mode"])
         grouped.setdefault(key, []).append(r)
     rows = []
     for (ds, task, model, mode), items in grouped.items():
         if len(items) < 2:
             continue
-        dfs = _load_sorted_preds(items, "predictions_test.csv")
+        dfs = _load_sorted_preds(items, "predictions_test.csv", pred_cache=pred_cache)
         if not dfs or len(dfs) < 2:
             continue
-        cfg = {}
-        cfg_path = Path(items[0]["run_dir"]) / "config.json"
-        if cfg_path.exists():
-            cfg = read_json(cfg_path)
+        cfg = items[0].get("_config") or {}
+        if not cfg:
+            cfg_path = Path(items[0]["run_dir"]) / "config.json"
+            if cfg_path.exists():
+                cfg = read_json(cfg_path)
         num_classes = int(cfg.get("num_classes", 3))
         centers = cfg.get("class_score_centers") or []
         thresholds = cfg.get("label_thresholds") or []
@@ -354,7 +457,11 @@ def compute_ensembles(runs: List[dict], results_dir: Path) -> Optional[pd.DataFr
     return df
 
 
-def compute_cross_model_ensembles(runs: List[dict], results_dir: Path) -> Optional[pd.DataFrame]:
+def compute_cross_model_ensembles(
+    runs: List[dict],
+    results_dir: Path,
+    pred_cache: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
+) -> Optional[pd.DataFrame]:
     """Build cross-architecture validation-weighted ensembles evaluated strictly on test.
 
     For each ``(dataset, task)`` having >=2 model families with both
@@ -365,8 +472,7 @@ def compute_cross_model_ensembles(runs: List[dict], results_dir: Path) -> Option
     for r in runs:
         if r.get("model") == "mean":
             continue
-        rdir = Path(r["run_dir"])
-        if not ((rdir / "predictions_val.csv").exists() and (rdir / "predictions_test.csv").exists()):
+        if r.get("_is_ablation") or str(r.get("model", "")).endswith(("_nopsych", "_nomtl")):
             continue
         dt_key = (r["dataset"], r["task"])
         fam_key = (r["model"], r["input_mode"])
@@ -375,20 +481,24 @@ def compute_cross_model_ensembles(runs: List[dict], results_dir: Path) -> Option
     rows = []
     rng = np.random.RandomState(42)
     for (ds, task), fam_map in sorted(by_ds_task.items()):
+        t_dt = time.time()
+        print(f"      -> stacking {ds} / {task} ({len(fam_map)} model families) ...")
         # Aggregate per-family val & test predictions across seeds
         families = []
         val_ref_df = None
         test_ref_df = None
         cfg0 = None
         for fam_key, items in sorted(fam_map.items()):
-            v_dfs = _load_sorted_preds(items, "predictions_val.csv")
-            t_dfs = _load_sorted_preds(items, "predictions_test.csv")
+            v_dfs = _load_sorted_preds(items, "predictions_val.csv", pred_cache=pred_cache)
+            t_dfs = _load_sorted_preds(items, "predictions_test.csv", pred_cache=pred_cache)
             if not v_dfs or not t_dfs:
                 continue
             if cfg0 is None:
-                cfg_path = Path(items[0]["run_dir"]) / "config.json"
-                if cfg_path.exists():
-                    cfg0 = read_json(cfg_path)
+                cfg0 = items[0].get("_config") or None
+                if not cfg0:
+                    cfg_path = Path(items[0]["run_dir"]) / "config.json"
+                    if cfg_path.exists():
+                        cfg0 = read_json(cfg_path)
             num_classes = int((cfg0 or {}).get("num_classes", 3))
             centers = (cfg0 or {}).get("class_score_centers") or []
             v_avg = _average_seed_predictions(v_dfs, task, num_classes, centers)
@@ -434,19 +544,34 @@ def compute_cross_model_ensembles(runs: List[dict], results_dir: Path) -> Option
         for _ in range(500):
             candidates.append(rng.dirichlet(np.ones(m_cnt)))
 
+        use_boundary_val = (task == "ordinal") and all(f["val"]["boundary"] is not None for f in families)
+        if task == "regression":
+            val_stack = np.stack([f["val"]["score"] for f in families], axis=0)
+            qwk_weights = None
+        elif use_boundary_val:
+            val_stack = np.stack([f["val"]["boundary"] for f in families], axis=0)
+            idx = np.arange(num_classes, dtype=np.float64)
+            qwk_weights = ((idx[:, None] - idx[None, :]) ** 2) / float((num_classes - 1) ** 2) if num_classes > 1 else None
+        else:
+            val_stack = np.stack([f["val"]["probs"] for f in families], axis=0)
+            idx = np.arange(num_classes, dtype=np.float64)
+            qwk_weights = ((idx[:, None] - idx[None, :]) ** 2) / float((num_classes - 1) ** 2) if num_classes > 1 else None
+
         def _val_objective(w: np.ndarray) -> float:
             if task == "regression":
-                blend = sum(w[i] * families[i]["val"]["score"] for i in range(m_cnt))
+                blend = np.tensordot(w, val_stack, axes=1)
                 return float(np.sqrt(np.mean((blend - y_val_label) ** 2)))
-            if task == "ordinal" and all(f["val"]["boundary"] is not None for f in families):
-                b_blend = sum(w[i] * families[i]["val"]["boundary"] for i in range(m_cnt))
+            if use_boundary_val:
+                b_blend = np.tensordot(w, val_stack, axes=1)
                 cum = np.minimum.accumulate(np.clip(b_blend, 0.0, 1.0), axis=1)
-                lv = np.sum(cum > 0.5, axis=1).astype(int)
+                lv = np.sum(cum > 0.5, axis=1).astype(np.int64)
             else:
-                p_blend = sum(w[i] * families[i]["val"]["probs"] for i in range(m_cnt))
-                lv = np.argmax(p_blend, axis=1).astype(int)
-            cm = compute_classification_metrics(y_val_class, lv, num_classes)
-            return -(cm["macro_f1"] + 0.5 * cm["qwk"] - 0.05 * cm["ordinal_mae"])
+                p_blend = np.tensordot(w, val_stack, axes=1)
+                lv = np.argmax(p_blend, axis=1).astype(np.int64)
+            macro_f1, qwk, ordinal_mae = _fast_ord_objective_metrics(
+                y_val_class, lv, num_classes, qwk_weights=qwk_weights
+            )
+            return -(macro_f1 + 0.5 * qwk - 0.05 * ordinal_mae)
 
         best_w = candidates[0]
         best_obj = _val_objective(best_w)
@@ -455,6 +580,7 @@ def compute_cross_model_ensembles(runs: List[dict], results_dir: Path) -> Option
             if val_obj < best_obj - 1e-12:
                 best_obj = val_obj
                 best_w = w
+        print(f"         done {ds} / {task} in {time.time() - t_dt:.1f}s ({len(families)} families)")
 
         # Evaluate chosen weights strictly once on test
         if task == "regression":
@@ -536,7 +662,10 @@ def copy_figures(runs: List[dict], results_dir: Path) -> List[dict]:
     fig_dir.mkdir(parents=True, exist_ok=True)
     entries = []
     used = set()
-    for r in runs:
+    copied = 0
+    reused = 0
+    total = len(runs)
+    for idx, r in enumerate(runs, 1):
         src = Path(r["run_dir"]) / "loss_curve.png"
         if not src.exists():
             continue
@@ -551,10 +680,23 @@ def copy_figures(runs: List[dict], results_dir: Path) -> List[dict]:
         used.add(name)
         dst = fig_dir / f"{name}.png"
         try:
-            shutil.copy2(src, dst)
+            src_st = src.stat()
+            if dst.exists():
+                dst_st = dst.stat()
+                if dst_st.st_size == src_st.st_size and dst_st.st_mtime >= src_st.st_mtime - 1.0:
+                    reused += 1
+                else:
+                    shutil.copy2(src, dst)
+                    copied += 1
+            else:
+                shutil.copy2(src, dst)
+                copied += 1
             entries.append({"run": r["run"], "path": f"results/figures/{dst.name}", "dataset": r["dataset"], "task": r["task"], "model": r["model"], "seed": r.get("seed")})
         except Exception as e:
             print(f"[warn] copy figure failed {src}: {e}")
+        if (copied + reused) > 0 and (copied + reused) % 20 == 0:
+            print(f"      -> figures progress: {copied + reused} processed ({copied} copied, {reused} reused, scan {idx}/{total})")
+    print(f"      -> figures done: {len(entries)} total ({copied} copied, {reused} reused)")
     if entries:
         atomic_write_dataframe(pd.DataFrame(entries), results_dir / "figures_index.csv", index=False, encoding="utf-8")
     return entries
@@ -623,6 +765,11 @@ def update_readme(readme_path: Path, results_dir: Path, table_md: str, ens_md: s
 
 
 def main(argv=None) -> int:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
     parser = argparse.ArgumentParser(description="Aggregate QDP experiment results.")
     parser.add_argument("--runs_dir", type=str, default=str(ROOT / "results" / "runs"))
     parser.add_argument("--results_dir", type=str, default=str(ROOT / "results"))
@@ -630,13 +777,19 @@ def main(argv=None) -> int:
     parser.add_argument("--readme", type=str, default=str(ROOT / "README.md"))
     args = parser.parse_args(argv)
 
+    t0 = time.time()
     runs_dir = Path(args.runs_dir)
     results_dir = Path(args.results_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[1/5] Scanning completed runs in {runs_dir} ...")
     runs = load_runs(runs_dir)
     if not runs:
         print(f"[info] no runs found under {runs_dir}. Nothing to aggregate.")
         return 0
+    print(f"[1/5] Loaded {len(runs)} completed runs in {time.time() - t0:.1f}s")
+
+    t1 = time.time()
+    print("[2/5] Writing summary tables ...")
     df_all, df_mean = aggregate(runs)
     atomic_write_dataframe(df_all, results_dir / "summary_all_runs.csv", index=False, encoding="utf-8")
     atomic_write_dataframe(df_mean, results_dir / "summary_mean_std.csv", index=False, encoding="utf-8")
@@ -646,22 +799,35 @@ def main(argv=None) -> int:
     df_unseen = aggregate_unseen(runs)
     if df_unseen is not None:
         atomic_write_dataframe(df_unseen, results_dir / "summary_unseen.csv", index=False, encoding="utf-8")
+    print(f"[2/5] Summary tables written in {time.time() - t1:.1f}s")
 
-    df_ens = compute_ensembles(runs, results_dir)
+    pred_cache: Dict[str, Optional[pd.DataFrame]] = {}
+    t2 = time.time()
+    print("[3/5] Computing same-model multi-seed ensembles ...")
+    df_ens = compute_ensembles(runs, results_dir, pred_cache=pred_cache)
     if df_ens is not None:
         atomic_write_dataframe(df_ens, results_dir / "ensemble_metrics.csv", index=False, encoding="utf-8")
-    df_cross = compute_cross_model_ensembles(runs, results_dir)
+    print(f"[3/5] Seed ensembles done in {time.time() - t2:.1f}s ({len(df_ens) if df_ens is not None else 0} groups)")
+
+    t3 = time.time()
+    print("[4/5] Computing cross-architecture stacking ensembles ...")
+    df_cross = compute_cross_model_ensembles(runs, results_dir, pred_cache=pred_cache)
     if df_cross is not None:
         atomic_write_dataframe(df_cross, results_dir / "cross_ensemble_metrics.csv", index=False, encoding="utf-8")
     ens_md = _ensemble_md(df_ens, df_cross)
     if ens_md:
         atomic_write_text("# 集成结果汇总\n\n" + ens_md + "\n", results_dir / "ensemble_table.md")
+    print(f"[4/5] Cross-model stacking done in {time.time() - t3:.1f}s ({len(df_cross) if df_cross is not None else 0} tasks)")
 
+    t4 = time.time()
+    print("[5/5] Copying loss curve figures ...")
     fig_entries = copy_figures(runs, results_dir)
+    print(f"[5/5] Figures step done in {time.time() - t4:.1f}s")
+
     if args.update_readme:
         update_readme(Path(args.readme), results_dir, table_md, ens_md, fig_entries)
         print(f"[ok] updated README markers in {args.readme}")
-    print(f"[ok] aggregated {len(runs)} runs -> {results_dir}")
+    print(f"[ok] aggregated {len(runs)} runs -> {results_dir} (total {time.time() - t0:.1f}s)")
     print("     - summary_all_runs.csv / summary_mean_std.csv / summary_table.md")
     if df_unseen is not None:
         print("     - summary_unseen.csv")

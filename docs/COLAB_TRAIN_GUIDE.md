@@ -16,11 +16,10 @@ MyDrive/QDP_AI_For_Edu/
 ├── COLAB_TRAIN_GUIDE.md             # 本操作手册副本
 ├── colab/
 │   └── QDP_Colab_Training.ipynb     # 一键运行 Notebook（右键 -> 打开方式 -> Google Colaboratory）
-├── code/                            # 完整源码镜像（与压缩包一致，方便在线查看/对照）
 ├── data/
 │   └── processed/                   # 首次运行自动下载并缓存预处理后的 dtqdc / racepp / qdiff
 ├── cache/
-│   └── huggingface/                 # 持久化缓存预训练模型权重（重启 Colab 无需重复下载）
+│   └── huggingface/                 # （已停用 Drive FUSE 缓存；HF 模型改存 Colab 本地 SSD /content/.hf_cache）
 └── outputs/
     ├── runs/                        # 每个实验 run 的断点、最优权重、指标、预测 CSV、_SUCCESS.json
     ├── logs/                        # 实时训练日志文件（colab_YYYYmmdd_HHMMSS.log）
@@ -54,7 +53,7 @@ MyDrive/QDP_AI_For_Edu/
 | **Cell 7** | `improved` + `innovative_rnn` | CORAL 有序分类 + **MS-AttnNet**（多尺度 CNN+BiLSTM+4头注意力+心理测量融合+OrderedLogit/Multi-Task） | 22 | 约 25–35 min | 约 12–18 min |
 | **Cell 8** | `ablation` | 输入模式消融（`q/qo/qc/qoc`）+ 心理测量/多任务创新消融 | 7 | 约 8–12 min | 约 4–6 min |
 | **Cell 9** | `transformer` | 经典 `bert-base-chinese`（DT-QDC）+ `distilbert-base-uncased`（RACE++/QDIFF） | 9 | 约 35–55 min | 约 12–20 min |
-| **Cell 10** | `innovative_transformer` | 旗舰 **QDP-Transformer**（`hfl/chinese-roberta-wwm-ext` + `microsoft/deberta-v3-base`，多层池化+心理测量+LLRD） | 12 | 约 90–140 min（可分数据集跑） | 约 30–50 min |
+| **Cell 10** | `innovative_transformer` | 旗舰 **QDP-Transformer**（`hfl/chinese-roberta-wwm-ext` + `roberta-base`，BF16/SDPA+多层池化+心理测量+LLRD） | 12 | 约 60–90 min（可分数据集跑） | 约 45–60 min（RACE++ 单次约 10–14 min） |
 | **Cell 11** | 汇总打包 | 生成全部对比表、严格 Unseen 指标、**跨架构 Stacking 集成**并打包 `qdp_colab_outputs.zip` | - | 约 1 min | 约 1 min |
 
 > 提示：若在免费版 T4 上运行 **Cell 10 (`innovative_transformer`)**，可在单元格下拉框 `DATASETS_TO_RUN` 先选 `qdiff`（最快），再选 `dtqdc`，最后选 `racepp`；即便中途断线也无需担心，原因见第 3 节。
@@ -89,15 +88,24 @@ python scripts/train_status.py --runs_dir /content/drive/MyDrive/QDP_AI_For_Edu/
 
 ## 4. 关键算法与显存自适应说明
 
-- **DeBERTa-v3 精度自动适配**：`microsoft/deberta-v3-base` 在纯 FP16 下容易触发注意力溢出（NaN）。`train.py` 默认使用 `--amp_dtype auto`：
-  - 在 **L4 / A100** 等支持 BF16 的 GPU 上自动启用 **BF16 混合精度**（兼顾速度与稳定性）；
-  - 在 **T4**（不支持原生 BF16）上运行 DeBERTa 系列时自动切换 **FP32 + 梯度检查点（Gradient Checkpointing）+ 梯度累积（`batch_size=8, grad_accum_steps=2`）**，避免 NaN 与 OOM。
+- **L4 / A100 满载加速引擎与骨架切换**：
+  - 英文旗舰骨架默认从 `microsoft/deberta-v3-base` 切换为 **`roberta-base`**（与中文 `hfl/chinese-roberta-wwm-ext` 对称），可直接走原生 **BF16 + PyTorch SDPA（FlashAttention）**，在 L4 上较 DeBERTa-v3 FP32 提速约 **4–5 倍**；如此前已用 `deberta-v3-base` 跑完同名 run，`run_experiments.py` 会自动检测 `config.json` 中的 `encoder_name` 变更并干净重跑覆盖；
+  - **显存自适应 Batch Size & 学习率缩放**：L4/A100（显存 `>=20 GB`）下 `QDP-Transformer`（非 DeBERTa）自动使用 `batch_size=32, grad_accum=1, lr=3e-5`（T4 上 `racepp` 自动回退 `16x2` 保持等效 batch 32）；
+  - **CUDA `AdamW(fused=True)` + Linux `num_workers=2` + 验证/测试 2× Batch Size**：减少 Python/核函数调度开销，充分压榨 GPU；
+  - **长度分桶 Megabatch + 动态 Padding**：按相似长度分批并对齐到 8 的倍数，大幅降低自注意力无效填充计算；
+  - **保留 DeBERTa-v3 安全兼容**：如需手动对比 `--encoder_name microsoft/deberta-v3-base`，在 `--amp_dtype auto` 下仍自动启用 `FP32 + TF32` 防 NaN。
 - **若仍遇到显存不足（CUDA OOM）**：在命令行中传入更小的 `--batch_size`（例如 `--batch_size 4`）：
   ```bash
   !python scripts/run_colab.py --drive_root /content/drive/MyDrive/QDP_AI_For_Edu \
     --stage innovative_transformer --datasets racepp --batch_size 4
   ```
-- **Hugging Face 下载缓存持久化**：`run_colab.py` 已把 `HF_HOME` 指向 `MyDrive/QDP_AI_For_Edu/cache/huggingface`，`chinese-roberta-wwm-ext`、`deberta-v3-base`、`bert-base-chinese`、`distilbert-base-uncased` 下载一次后长期保留在 Drive。
+- **Hugging Face 缓存位于 Colab 本地高速盘（`/content/.hf_cache`）**：Google Drive FUSE 文件系统不支持 POSIX 符号链接与 `safetensors` 的 `mmap()`，直接放 Drive 会导致 `SafetensorError: header too large`。`run_colab.py` 已将 `HF_HOME` 固定在 Colab 本地盘 `/content/.hf_cache`，并在 `models/transformer_model.py` 中加入了坏缓存自动 `force_download=True` 兜底重试。
+- **DeBERTa-v3 的 Protobuf 版本要求**：`requirements-colab.txt` 已固定 `protobuf>=7.36.1` 以兼容 Colab 安装的 `transformers` 5.x（`sentencepiece_model.proto` gencode 7.36.1）。每当更新了 `qdp_code_bundle.zip` 后，请重新运行 **Cell 2** 以同步最新代码与依赖；`get_tokenizer()` 遇到 Protobuf 版本不匹配时会直接给出明确升级提示，而不再反复触发 `force_download=True`。
+- **超参升级后重跑已完成子集（可选）**：已完成的 run 默认自动跳过；如希望用校准后的 `QDP-Transformer` 默认参数刷新已完成的数据集（例如 DT-QDC 的 5 个 run），可运行：
+  ```bash
+  !python scripts/run_colab.py --drive_root /content/drive/MyDrive/QDP_AI_For_Edu \
+    --stage innovative_transformer --datasets dtqdc --force --save_every_minutes 8 --no-finalize
+  ```
 
 ---
 
@@ -110,6 +118,7 @@ python scripts/train_status.py --runs_dir /content/drive/MyDrive/QDP_AI_For_Edu/
 - `cross_ensemble_metrics.csv`（验证集寻优的跨架构 Stacking 集成）
 - `figures/*.png`（各 run Loss 曲线）
 - `qdp_colab_outputs.zip`（全部已完成 run 的轻量指标/预测/非大型权重 + 汇总表压缩包）
+- 汇总与打包已启用**分步实时进度输出**、预测 CSV 内存缓存与消融变体自动拆行（`ms_attn_net_nopsych` / `ms_attn_net_nomtl` 不再混入主模型均值与跨架构 Stacking）；`pack_outputs.py` 会先在 Colab 本地高速盘 `/tmp` 暂存打包，再一次性原子拷贝到 Drive 并自动清理残留 `.tmp`。
 
 **回到本地 Windows 项目目录（`D:/desktop/item`）后**：
 1. 从 Google Drive 下载 `qdp_colab_outputs.zip` 到项目根目录（或放到 `results/qdp_colab_outputs.zip`），解压覆盖到 `D:/desktop/item/`（压缩包内部路径已按 `results/...` 组织好）。

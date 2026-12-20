@@ -15,7 +15,7 @@
   2. **`MS-AttnNet`（`models/ms_attn_net.py`）**：Spatial Embedding Dropout + 并行多尺度 Masked 1D-CNN（kernels 2/3/5）+ 2 层 Packed Bi-LSTM 门控融合 + 4 头注意力池化 + Multi-Sample Dropout。
   3. **`OrderedLogitHead` + `BalancedOrdinalLoss`（`models/ordinal.py`）**：以严格递增可学习阈值实现零交叉秩一致预测，并联合边界均衡 BCE 与软化 DRPS 惩罚远距离错分。
   4. **`DifficultyRegressionLoss` + 辅助有序头多任务协同**：在连续难度回归中联合 Huber 点损失、可微批次 Pearson 相关性损失、Pairwise 排序边界损失与辅助 `OrderedLogit` 监督。
-  5. **`QDP-Transformer`（`models/qdp_transformer.py`）**：选用中文 `hfl/chinese-roberta-wwm-ext` 与英文 `microsoft/deberta-v3-base`，结合顶层 4 层加权池化、Token 注意力池化（支持子词合并可视化）、心理测量特征门控融合与 LLRD 分层学习率衰减。
+  5. **`QDP-Transformer`（`models/qdp_transformer.py`）**：选用中文 `hfl/chinese-roberta-wwm-ext` 与英文 `roberta-base`（支持 L4 原生 BF16/SDPA 满载加速，亦可经 `--encoder_name` 切换 `microsoft/deberta-v3-base`），结合顶层 4 层加权池化、Token 注意力池化（支持子词合并可视化）、心理测量特征门控融合与 LLRD 分层学习率衰减。
   6. **验证集寻优的跨架构 Stacking 集成 + 严格 Unseen 泛化评估**：在 `scripts/build_results.py` 输出 `cross_ensemble_metrics.csv` 与 `summary_unseen.csv`。
 - **Colab + Drive 断点续训全链路**：`colab/QDP_Colab_Training.ipynb`、`scripts/run_colab.py`、`scripts/make_colab_bundle.py` 与 `docs/COLAB_TRAIN_GUIDE.md`，支持 Drive 自动同步数据集与 HF 缓存、epoch 级 + epoch 内定时/信号抢占断点保存与精确样本续训、`_SUCCESS.json` 完成跳过与自动清理大型优化器状态。
 - **Web 系统（`app.py`）**：同时支持 `Bi-LSTM+Attention`、`MS-AttnNet`、`QDP-Transformer` 的单题/批量预测、词元注意力热力图及 26 维心理测量指标卡片。
@@ -30,7 +30,7 @@
 | `improved` | CORAL 有序分类基线与 Bi-LSTM+Attention（3 seeds） | 10 |
 | `innovative_rnn` | `MS-AttnNet`（回归 + 有序，3 seeds） | 12 |
 | `transformer` | 经典 `bert-base-chinese` / `distilbert-base-uncased` 对照 | 9 |
-| `innovative_transformer` | 旗舰 `QDP-Transformer`（`chinese-roberta-wwm-ext` / `deberta-v3-base`） | 12 |
+| `innovative_transformer` | 旗舰 `QDP-Transformer`（`chinese-roberta-wwm-ext` / `roberta-base`，英文可切换 `deberta-v3-base`） | 12 |
 | `ablation` | 输入模式消融（4）+ 心理测量特征/多任务排序损失消融（3） | 7 |
 
 ---
@@ -39,7 +39,7 @@
 
 1. **高速训练 + 原子备份**：Colab 本地 `/content/qdp_project` 读写速度远高于 Drive FUSE；训练过程通过 `atomic_copy_file` 将 `checkpoint.pt`、`best_model.pt`、`history.csv`、`loss_curve.png`、`_SUCCESS.json` 原子同步至 `MyDrive/QDP_AI_For_Edu/outputs/runs/`。
 2. **epoch 内确定性断点**：每个 epoch 开始生成随机排列 `epoch_order`，每 `--save_every_minutes` 分钟（或 `--save_every_steps` 步、或捕获 `SIGTERM`/`SIGINT`）在优化器更新边界保存 `in_epoch=True`、`epoch_order` 与 `epoch_samples_seen`；续训时利用 `Subset(train_ds, epoch_order[epoch_samples_seen:])` 精确完成剩余样本而不重复训练。
-3. **跨硬件精度自适应**：`--amp_dtype auto` 在 L4/A100 启用 BF16，在 T4 上为 `deberta-v3` 自动切换 FP32 + Gradient Checkpointing + 梯度累积，防止 FP16 溢出。
+3. **跨硬件精度自适应**：`--amp_dtype auto` 在 L4/A100 上对 `roberta-base` / `bert-base-chinese` 启用原生 BF16 + SDPA 满载加速（自动 `batch_size=32`），对 `microsoft/deberta-v3-base` 自动启用 FP32 + TF32 防 NaN；在 T4 上启用原生 FP16 及显存自适应梯度累积/Checkpointing。
 4. **Drive 空间管理**：Transformer / QDP-Transformer 完成后（写出 `_SUCCESS.json`）自动清理本地及 Drive 上的大体积 `checkpoint.pt`，仅保留 `best_model.pt` 与预测/指标。
 
 ---
@@ -51,4 +51,4 @@
 - [x] `scripts/run_experiments.py`、`scripts/train_status.py`、`scripts/run_colab.py`、`scripts/make_colab_bundle.py`、`requirements-colab.txt`、`colab/QDP_Colab_Training.ipynb`、`docs/COLAB_TRAIN_GUIDE.md` 就绪。
 - [x] 本地 `.venv` pytest 全量单元测试（含离线 Transformer、`MS-AttnNet`、`QDP-Transformer`、epoch 内外 + Drive 备份恢复断点续训、跨架构 Stacking、Colab 打包校验与 Notebook 格式校验）通过。
 - [x] Google Drive 创建 `QDP_AI_For_Edu/` 并上传干净源码、源码压缩包、Notebook 与操作手册。
-- [ ] 用户在 Google Colab 运行 `QDP_Colab_Training.ipynb` 完成全量实验并下载 `qdp_colab_outputs.zip` 汇总更新 `README.md`。
+- [x] 用户在 Google Colab 运行 `QDP_Colab_Training.ipynb` 完成全量 68/68 runs 实验，已同步 `qdp_colab_outputs.zip` 至本地、生成 61 张 Loss 曲线与全部汇总/集成表并更新 `README.md`。

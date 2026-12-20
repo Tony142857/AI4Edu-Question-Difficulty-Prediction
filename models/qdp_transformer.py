@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 from typing import Dict, List, Optional
 
 import utils as _utils  # noqa: F401,E402
@@ -13,6 +14,7 @@ import torch.nn as nn
 
 from .features import NUM_PSYCH_FEATURES, GatedFeatureFusion
 from .ordinal import OrderedLogitHead
+from .transformer_model import load_pretrained_encoder
 
 _LAYER_IDX_RE = re.compile(r"(?:^|\.)(?:layer|layers|block)\.(\d+)\.")
 
@@ -40,10 +42,9 @@ class QDPTransformerModel(nn.Module):
         num_msd: int = 5,
         num_pool_layers: int = 4,
         grad_checkpointing: bool = False,
+        residual_pool: bool = False,
     ):
         super().__init__()
-        from transformers import AutoModel
-
         if task not in {"regression", "classification", "ordinal"}:
             raise ValueError(f"Unsupported task: {task}")
         self.encoder_name = encoder_name
@@ -54,27 +55,39 @@ class QDPTransformerModel(nn.Module):
         self.aux_ordinal = bool(aux_ordinal and task == "regression" and self.num_classes > 1)
         self.num_msd = max(1, int(num_msd))
         self.num_pool_layers = max(1, int(num_pool_layers))
+        self.residual_pool = bool(residual_pool)
         self.output_dim = (
             1
             if task == "regression"
             else (self.num_classes if task == "classification" else max(1, self.num_classes - 1))
         )
 
-        try:
-            self.encoder = AutoModel.from_pretrained(encoder_name, local_files_only=True)
-        except Exception:
-            self.encoder = AutoModel.from_pretrained(encoder_name)
+        self.encoder = load_pretrained_encoder(encoder_name)
 
         cfg = self.encoder.config
         if hasattr(cfg, "use_cache"):
             cfg.use_cache = False
-        if grad_checkpointing and hasattr(self.encoder, "gradient_checkpointing_enable"):
-            try:
-                self.encoder.gradient_checkpointing_enable(
-                    gradient_checkpointing_kwargs={"use_reentrant": False}
-                )
-            except TypeError:
-                self.encoder.gradient_checkpointing_enable()
+        if grad_checkpointing:
+            if hasattr(self.encoder, "activation_checkpointing_enable"):
+                try:
+                    self.encoder.activation_checkpointing_enable(
+                        gradient_checkpointing_kwargs={"use_reentrant": False}
+                    )
+                except TypeError:
+                    self.encoder.activation_checkpointing_enable()
+            elif hasattr(self.encoder, "gradient_checkpointing_enable"):
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=r".*gradient_checkpointing_enable.*deprecated.*",
+                        category=FutureWarning,
+                    )
+                    try:
+                        self.encoder.gradient_checkpointing_enable(
+                            gradient_checkpointing_kwargs={"use_reentrant": False}
+                        )
+                    except TypeError:
+                        self.encoder.gradient_checkpointing_enable()
 
         hidden = (
             getattr(cfg, "hidden_size", None)
@@ -90,7 +103,11 @@ class QDPTransformerModel(nn.Module):
             or getattr(cfg, "num_layers", 12)
         )
 
-        self.layer_weights = nn.Parameter(torch.zeros(self.num_pool_layers, dtype=torch.float32))
+        if self.num_pool_layers > 1:
+            init_lw = torch.linspace(-0.6, 0.6, self.num_pool_layers, dtype=torch.float32)
+        else:
+            init_lw = torch.zeros(1, dtype=torch.float32)
+        self.layer_weights = nn.Parameter(init_lw)
         attn_hidden = max(64, self.hidden_size // 2)
         self.attn = nn.Sequential(
             nn.Linear(self.hidden_size, attn_hidden),
@@ -187,16 +204,21 @@ class QDPTransformerModel(nn.Module):
         else:
             mask = attention_mask.bool()
         mask_f = mask.unsqueeze(-1).to(hidden.dtype)
-        mean_pool = (hidden * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp(min=1.0)
+        hidden_valid = hidden.masked_fill(~mask.unsqueeze(-1), 0.0)
+        mean_pool = hidden_valid.sum(dim=1) / mask_f.sum(dim=1).clamp(min=1.0)
 
-        # Float32 masked attention pooling for AMP fp16 stability & visualization
-        scores = self.attn(hidden).squeeze(-1).float()
-        scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+        # Float32 masked attention pooling with safe constant for AMP/DeBERTa stability & visualization
+        scores = self.attn(hidden_valid).squeeze(-1).float()
+        scores = scores.masked_fill(~mask, -1e4)
         weights = torch.softmax(scores, dim=-1)
         self.last_attn_weights = weights.detach()
-        attn_ctx = torch.bmm(weights.to(hidden.dtype).unsqueeze(1), hidden).squeeze(1)
+        attn_ctx = torch.bmm(weights.to(hidden_valid.dtype).unsqueeze(1), hidden_valid).squeeze(1)
 
-        repr_vec = self.pool_proj(torch.cat([attn_ctx, mean_pool], dim=-1))
+        pooled_delta = self.pool_proj(torch.cat([attn_ctx, mean_pool], dim=-1))
+        if self.residual_pool:
+            repr_vec = 0.5 * (attn_ctx + mean_pool) + 0.5 * pooled_delta
+        else:
+            repr_vec = pooled_delta
         if self.psych_fusion is not None:
             repr_vec = self.psych_fusion(repr_vec, features)
 

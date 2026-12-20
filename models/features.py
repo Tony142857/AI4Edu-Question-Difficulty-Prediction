@@ -377,6 +377,7 @@ class GatedFeatureFusion(nn.Module):
                 nn.init.xavier_uniform_(m.weight)
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
+        nn.init.constant_(self.gate.bias, -2.0)
 
     def forward(self, text_feat: torch.Tensor, features: Optional[torch.Tensor] = None) -> torch.Tensor:
         t_proj = self.text_proj(text_feat)

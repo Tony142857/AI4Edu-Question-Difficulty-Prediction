@@ -10,7 +10,7 @@
   2. **多尺度卷积-双向记忆混合网络 `MS-AttnNet`（`models/ms_attn_net.py`）**：并行多尺度 Masked 1D-CNN（2/3/5-gram）+ 2 层 Packed Bi-LSTM 门控融合 + 4 头自适应注意力池化 + Multi-Sample Dropout；
   3. **严格秩一致有序回归 `OrderedLogitHead` + `Balanced DRPS`（`models/ordinal.py`）**：以严格递增可学习阈值（$\tau_0 < \tau_1 < \dots < \tau_{K-2}$）保证累积边界概率单调性，并联合边界类别加权 BCE 与连续分级概率评分（DRPS），消除传统 CORAL 阈值交叉与长尾类别失衡；
   4. **连续难度相关性优化与多任务协同损失 `DifficultyRegressionLoss`**：在回归主任务（如 DT-QDC 错误率预测）中联合 Huber 点损失、可微批次 Pearson 相关性损失、Pairwise 排序边界损失与辅助 `OrderedLogit` 离散分级头；
-  5. **旗舰架构 `QDP-Transformer`（`models/qdp_transformer.py`）**：采用更强预训练底座（中文 `hfl/chinese-roberta-wwm-ext`、英文 `microsoft/deberta-v3-base`），集成**顶层 4 层加权池化**、**Float32 token 注意力池化（支持子词合并可视化）**、心理测量门控融合、**分层学习率衰减（LLRD）**与 Cosine Warmup 调度；
+  5. **旗舰架构 `QDP-Transformer`（`models/qdp_transformer.py`）**：采用更强预训练底座（中文 `hfl/chinese-roberta-wwm-ext`、英文 `roberta-base`（支持原生 BF16 + SDPA 加速，亦可经 `--encoder_name` 切换 `microsoft/deberta-v3-base`）），集成**顶层 4 层加权池化**、**Float32 token 注意力池化（支持子词合并可视化）**、心理测量门控融合、**分层学习率衰减（LLRD）**与 Cosine Warmup 调度；
   6. **验证集寻优的跨架构 Stacking 集成 + 严格 Unseen 测试评估**：在 `scripts/build_results.py` 中自动以 `predictions_val.csv` 寻优多架构融合权重并在 `predictions_test.csv` 单次评估；同时单独汇报剔除跨划分重复题干后的 `summary_unseen.csv` 真实泛化指标；
 - **Colab + Google Drive 断点续训全流程**：通过 `colab/QDP_Colab_Training.ipynb` 与 `scripts/run_colab.py`，支持 Drive 自动同步数据集与 HF 缓存、高速本地 SSD 训练 + epoch 级及 **epoch 内定时/抢占信号精确断点**原子同步至 Google Drive `MyDrive/QDP_AI_For_Edu`；
 - **Streamlit Web 展示**：支持单题预测、批量预测、注意力词元热力图（同时支持 `Bi-LSTM+Attn`、`MS-AttnNet` 与 `QDP-Transformer`）、26 维心理测量指标卡片及实验看板。
@@ -105,7 +105,7 @@ item/
 | `bilstm` / `bilstm_attn` | 经典复现 | Embedding(128) + 2层 Packed Bi-LSTM(128) + Float32 安全掩码加法注意力 + Mean/Max 池化 |
 | `ms_attn_net` | **创新轻量网络** | Spatial Dropout + **并行多尺度 Masked 1D-CNN(2/3/5)** + 2层 Packed Bi-LSTM 门控融合 + **4头注意力池化** + **26 维心理测量特征门控融合** + Multi-Sample Dropout + `OrderedLogit`/Multi-Task |
 | `transformer` | 预训练对照 | `bert-base-chinese`（DT-QDC）/ `distilbert-base-uncased`（RACE++/QDIFF）+ Mean Pooling |
-| `qdp_transformer` | **旗舰创新网络** | `hfl/chinese-roberta-wwm-ext`（中文）/ `microsoft/deberta-v3-base`（英文）+ **顶层4层加权池化** + Token 注意力池化 + **心理测量门控融合** + **OrderedLogit+Balanced DRPS / 多任务 Pearson+Pairwise 排序损失** + **LLRD** + Cosine Warmup |
+| `qdp_transformer` | **旗舰创新网络** | `hfl/chinese-roberta-wwm-ext`（中文）/ `roberta-base`（英文，支持原生 BF16 + SDPA 加速，亦可经 `--encoder_name` 切换 `microsoft/deberta-v3-base`）+ **顶层4层加权池化** + Token 注意力池化 + **心理测量门控融合** + **OrderedLogit+Balanced DRPS / 多任务 Pearson+Pairwise 排序损失** + **LLRD** + Cosine Warmup |
 
 ### 2. 实验矩阵（`scripts/run_experiments.py`，共 6 阶段 68 runs）
 
@@ -115,7 +115,7 @@ item/
 | `improved` | CORAL 有序分类基线与 Bi-LSTM+Attention（3 seeds） | 10 |
 | `innovative_rnn` | **MS-AttnNet** + OrderedLogit/Balanced DRPS + 多任务排序损失 + 心理测量融合（3 seeds） | 12 |
 | `transformer` | 经典 BERT / DistilBERT 微调对照 | 9 |
-| `innovative_transformer` | **QDP-Transformer**（Chinese-RoBERTa-wwm-ext / DeBERTa-v3-base + LLRD） | 12 |
+| `innovative_transformer` | **QDP-Transformer**（Chinese-RoBERTa-wwm-ext / RoBERTa-base + LLRD，英文可切换 DeBERTa-v3-base） | 12 |
 | `ablation` | 输入模式消融（4）+ 心理测量特征/多任务排序损失消融（3） | 7 |
 
 ---
@@ -174,15 +174,160 @@ py -3.10 -m venv .venv
 > 正式结果表与 Loss 曲线由 `scripts/build_results.py --update_readme` 根据 `results/runs/*/metrics.json` 自动生成并填充到下方标记区域（多 seed 报告 mean ± std，完整数值见 `results/summary_mean_std.csv`、`results/summary_unseen.csv`、`results/ensemble_metrics.csv`、`results/cross_ensemble_metrics.csv`）。
 
 <!-- RESULTS_TABLE_START -->
-> 待 Colab / 本地正式实验完成后将 `qdp_colab_outputs.zip` 解压回本项目，运行：
-> `.venv/Scripts/python.exe scripts/build_results.py --update_readme`
-> 自动生成三个数据集 × 多代模型对比表、Seed 集成表与跨架构 Stacking 集成表。
+> 下表由 `scripts/build_results.py` 根据 `results/runs/*/metrics.json` 自动生成；多 seed 报告 mean ± std，完整数值见 `results/summary_mean_std.csv` 与 `results/summary_table.md`。
+
+### dtqdc · regression
+| 模型 | 输入 | Seeds | RMSE↓ | MAE↓ | Pearson↑ | Spearman↑ | R²↑ | Level-MacroF1↑ |
+|---|---|---|---|---|---|---|---|---|
+| mean | qo | 1 | 0.1524 | 0.1251 | 0.0000 | 0.0000 | -0.0011 | 0.0862 |
+| tfidf_ridge | qo | 1 | 0.1187 | 0.0887 | 0.6307 | 0.6703 | 0.3928 | 0.3276 |
+| bilstm | qo | 1 | 0.1294 | 0.0958 | 0.5380 | 0.5682 | 0.2788 | 0.2632 |
+| bilstm_attn | q | 1 | 0.1353 | 0.1016 | 0.4889 | 0.5254 | 0.2114 | 0.2870 |
+| bilstm_attn | qo | 3 | 0.1295 ± 0.0008 | 0.0987 ± 0.0019 | 0.5332 ± 0.0080 | 0.5714 ± 0.0085 | 0.2776 ± 0.0088 | 0.2602 ± 0.0095 |
+| ms_attn_net_nopsych | qo | 1 | 0.1235 | 0.0864 | 0.6068 | 0.6459 | 0.3427 | 0.3823 |
+| ms_attn_net_nomtl | qo | 1 | 0.1235 | 0.0864 | 0.6023 | 0.6534 | 0.3424 | 0.3636 |
+| ms_attn_net | qo | 3 | 0.1227 ± 0.0030 | 0.0853 ± 0.0016 | 0.6144 ± 0.0160 | 0.6592 ± 0.0094 | 0.3513 ± 0.0314 | 0.3882 ± 0.0178 |
+| transformer | qo | 2 | 0.1173 ± 0.0028 | 0.0795 ± 0.0001 | 0.6646 ± 0.0070 | 0.7060 ± 0.0034 | 0.4065 ± 0.0286 | 0.4081 ± 0.0105 |
+| qdp_transformer | qo | 3 | 0.1228 ± 0.0010 | 0.0837 ± 0.0005 | 0.6292 ± 0.0033 | 0.6877 ± 0.0058 | 0.3504 ± 0.0110 | 0.3902 ± 0.0084 |
+
+### dtqdc · ordinal
+| 模型 | 输入 | Seeds | Acc↑ | MacroF1↑ | QWK↑ | Ord-MAE↓ | Score-MAE↓ |
+|---|---|---|---|---|---|---|---|
+| tfidf_logreg | qo | 1 | 0.4184 | 0.4168 | 0.5736 | 0.8656 | 0.0975 |
+| bilstm_attn | qo | 3 | 0.3997 ± 0.0057 | 0.3827 ± 0.0030 | 0.5700 ± 0.0138 | 0.8122 ± 0.0104 | 0.0915 ± 0.0011 |
+| ms_attn_net | qo | 3 | 0.3632 ± 0.0183 | 0.3513 ± 0.0166 | 0.5649 ± 0.0262 | 0.9494 ± 0.0429 | 0.0960 ± 0.0015 |
+| transformer | qo | 1 | 0.4519 | 0.4337 | 0.6575 | 0.7045 | 0.0770 |
+| qdp_transformer | qo | 2 | 0.3680 ± 0.0364 | 0.3669 ± 0.0361 | 0.5904 ± 0.0521 | 0.8967 ± 0.0903 | 0.0998 ± 0.0069 |
+
+### racepp · classification
+| 模型 | 输入 | Seeds | Acc↑ | MacroF1↑ | QWK↑ | Ord-MAE↓ | Score-MAE↓ |
+|---|---|---|---|---|---|---|---|
+| mean | qoc | 1 | 0.2545 | 0.1353 | 0.0000 | 0.8710 | 0.4355 |
+| tfidf_logreg | qoc | 1 | 0.7561 | 0.7162 | 0.6785 | 0.2490 | 0.1494 |
+| bilstm | qoc | 1 | 0.7207 | 0.6908 | 0.6520 | 0.2855 | 0.1613 |
+| bilstm_attn | qoc | 3 | 0.7480 ± 0.0067 | 0.6967 ± 0.0145 | 0.6486 ± 0.0201 | 0.2585 ± 0.0093 | 0.1482 ± 0.0091 |
+| transformer | qoc | 1 | 0.8180 | 0.8105 | 0.7622 | 0.1836 | 0.1076 |
+| qdp_transformer | qoc | 1 | 0.8906 | 0.8876 | 0.8478 | 0.1106 | 0.0637 |
+
+### racepp · ordinal
+| 模型 | 输入 | Seeds | Acc↑ | MacroF1↑ | QWK↑ | Ord-MAE↓ | Score-MAE↓ |
+|---|---|---|---|---|---|---|---|
+| bilstm_attn | q | 1 | 0.6696 | 0.6173 | 0.5247 | 0.3405 | 0.1979 |
+| bilstm_attn | qo | 1 | 0.7067 | 0.6683 | 0.6202 | 0.2987 | 0.1823 |
+| bilstm_attn | qoc | 3 | 0.7470 ± 0.0052 | 0.6973 ± 0.0064 | 0.6523 ± 0.0132 | 0.2577 ± 0.0065 | 0.1501 ± 0.0128 |
+| ms_attn_net_nopsych | qoc | 1 | 0.7118 | 0.6601 | 0.6065 | 0.2971 | 0.1686 |
+| ms_attn_net | qoc | 3 | 0.7358 ± 0.0053 | 0.6830 ± 0.0040 | 0.6375 ± 0.0035 | 0.2713 ± 0.0061 | 0.1559 ± 0.0036 |
+| transformer | qoc | 2 | 0.8149 ± 0.0257 | 0.7986 ± 0.0133 | 0.7524 ± 0.0198 | 0.1873 ± 0.0254 | 0.1064 ± 0.0177 |
+| qdp_transformer | qoc | 3 | 0.8293 ± 0.0031 | 0.8285 ± 0.0048 | 0.7878 ± 0.0046 | 0.1727 ± 0.0034 | 0.0800 ± 0.0011 |
+
+### qdiff · classification
+| 模型 | 输入 | Seeds | Acc↑ | MacroF1↑ | QWK↑ | Ord-MAE↓ | Score-MAE↓ |
+|---|---|---|---|---|---|---|---|
+| mean | q | 1 | 0.3918 | 0.1877 | 0.0000 | 0.8567 | 0.4284 |
+| tfidf_logreg | q | 1 | 0.6637 | 0.6457 | 0.5421 | 0.4123 | 0.2689 |
+| bilstm | q | 1 | 0.6754 | 0.6570 | 0.5472 | 0.3977 | 0.2186 |
+| bilstm_attn | q | 3 | 0.6569 ± 0.0017 | 0.6336 ± 0.0044 | 0.5239 ± 0.0160 | 0.4191 ± 0.0017 | 0.2296 ± 0.0058 |
+| bilstm_attn | qc | 1 | 0.6316 | 0.6109 | 0.5001 | 0.4591 | 0.2396 |
+| transformer | q | 2 | 0.6827 ± 0.0103 | 0.6611 ± 0.0123 | 0.6077 ± 0.0035 | 0.3728 ± 0.0062 | 0.2062 ± 0.0089 |
+| qdp_transformer | q | 1 | 0.6842 | 0.6700 | 0.5950 | 0.3801 | 0.2104 |
+
+### qdiff · ordinal
+| 模型 | 输入 | Seeds | Acc↑ | MacroF1↑ | QWK↑ | Ord-MAE↓ | Score-MAE↓ |
+|---|---|---|---|---|---|---|---|
+| bilstm_attn | q | 3 | 0.6559 ± 0.0219 | 0.6312 ± 0.0198 | 0.5335 ± 0.0316 | 0.4113 ± 0.0307 | 0.2263 ± 0.0131 |
+| ms_attn_net | q | 3 | 0.5789 ± 0.0263 | 0.5461 ± 0.0253 | 0.5108 ± 0.0287 | 0.5107 ± 0.0278 | 0.2314 ± 0.0049 |
+| transformer | q | 1 | 0.7076 | 0.6897 | 0.6459 | 0.3363 | 0.2037 |
+| qdp_transformer | q | 2 | 0.5702 ± 0.0207 | 0.5312 ± 0.0250 | 0.5472 ± 0.0230 | 0.5117 ± 0.0289 | 0.2243 ± 0.0041 |
+
+### 同模型 Seed 集成（多种子预测平均）
+
+| 数据集 | 任务 | 模型 | 输入 | Seeds | 方法 | 主指标 |
+|---|---|---|---|---|---|---|
+| dtqdc | regression | bilstm_attn+ensemble | qo | 3 | mean_score | RMSE=0.1275, MAE=0.0973, R²=0.2999 |
+| dtqdc | regression | ms_attn_net+ensemble | qo | 3 | mean_score | RMSE=0.1184, MAE=0.0821, R²=0.3955 |
+| dtqdc | regression | qdp_transformer+ensemble | qo | 3 | mean_score | RMSE=0.1198, MAE=0.0812, R²=0.3817 |
+| dtqdc | regression | transformer+ensemble | qo | 2 | mean_score | RMSE=0.1156, MAE=0.0781, R²=0.4247 |
+| dtqdc | ordinal | bilstm_attn+ensemble | qo | 3 | mean_boundary_threshold | Acc=0.3971, MacroF1=0.3775, QWK=0.5893 |
+| dtqdc | ordinal | ms_attn_net+ensemble | qo | 3 | mean_boundary_threshold | Acc=0.3790, MacroF1=0.3704, QWK=0.6046 |
+| dtqdc | ordinal | qdp_transformer+ensemble | qo | 2 | mean_boundary_threshold | Acc=0.3850, MacroF1=0.3848, QWK=0.6193 |
+| racepp | classification | bilstm_attn+ensemble | qoc | 3 | mean_prob_argmax | Acc=0.7692, MacroF1=0.7182, QWK=0.6795 |
+| racepp | ordinal | ms_attn_net+ensemble | qoc | 3 | mean_boundary_threshold | Acc=0.7451, MacroF1=0.6971, QWK=0.6584 |
+| racepp | ordinal | bilstm_attn+ensemble | qoc | 3 | mean_boundary_threshold | Acc=0.7703, MacroF1=0.7230, QWK=0.6853 |
+| racepp | ordinal | transformer+ensemble | qoc | 2 | mean_boundary_threshold | Acc=0.8325, MacroF1=0.8139, QWK=0.7755 |
+| racepp | ordinal | qdp_transformer+ensemble | qoc | 3 | mean_boundary_threshold | Acc=0.8252, MacroF1=0.8248, QWK=0.7839 |
+| qdiff | classification | transformer+ensemble | q | 2 | mean_prob_argmax | Acc=0.6901, MacroF1=0.6720, QWK=0.6157 |
+| qdiff | classification | bilstm_attn+ensemble | q | 3 | mean_prob_argmax | Acc=0.6550, MacroF1=0.6318, QWK=0.5110 |
+| qdiff | ordinal | ms_attn_net+ensemble | q | 3 | mean_boundary_threshold | Acc=0.5819, MacroF1=0.5484, QWK=0.5103 |
+| qdiff | ordinal | qdp_transformer+ensemble | q | 2 | mean_boundary_threshold | Acc=0.5848, MacroF1=0.5456, QWK=0.5684 |
+| qdiff | ordinal | bilstm_attn+ensemble | q | 3 | mean_boundary_threshold | Acc=0.6667, MacroF1=0.6388, QWK=0.5283 |
+
+### 跨架构 Stacking 集成（验证集寻优权重 + 测试集评估）
+
+| 数据集 | 任务 | 参与架构数 | 验证集最优权重配比 | 测试集主指标 |
+|---|---|---|---|---|
+| dtqdc | ordinal | 5 | bilstm_attn(qo):0.159, ms_attn_net(qo):0.063, tfidf_logreg(qo):0.389, transformer(qo):0.380 | Acc=0.4646, MacroF1=0.4515, QWK=0.6589 |
+| dtqdc | regression | 7 | bilstm(qo):0.023, bilstm_attn(q):0.057, bilstm_attn(qo):0.071, ms_attn_net(qo):0.259, qdp_transformer(qo):0.052, tfidf_ridge(qo):0.038, transformer(qo):0.501 | RMSE=0.1130, MAE=0.0781, R²=0.4496 |
+| qdiff | classification | 6 | bilstm(q):0.214, bilstm_attn(q):0.041, bilstm_attn(qc):0.307, qdp_transformer(q):0.083, tfidf_logreg(q):0.144, transformer(q):0.211 | Acc=0.6813, MacroF1=0.6634, QWK=0.5873 |
+| qdiff | ordinal | 4 | ms_attn_net(q):0.429, qdp_transformer(q):0.050, transformer(q):0.517 | Acc=0.6813, MacroF1=0.6658, QWK=0.6200 |
+| racepp | classification | 5 | bilstm(qoc):0.028, bilstm_attn(qoc):0.023, qdp_transformer(qoc):0.501, tfidf_logreg(qoc):0.273, transformer(qoc):0.175 | Acc=0.8931, MacroF1=0.8902, QWK=0.8518 |
+| racepp | ordinal | 6 | bilstm_attn(q):0.089, bilstm_attn(qo):0.016, bilstm_attn(qoc):0.113, ms_attn_net(qoc):0.039, qdp_transformer(qoc):0.522, transformer(qoc):0.220 | Acc=0.8607, MacroF1=0.8581, QWK=0.8221 |
+
 <!-- RESULTS_TABLE_END -->
+
+### 核心实验结论、消融分析与误差讨论
+
+- **核心效果亮点（全量 68/68 runs，详见 `results/summary_table.md` / `results/summary_unseen.csv` / `results/cross_ensemble_metrics.csv`）**：
+  - **RACE++（英文阅读理解，11.18 万题）**：`qdp_transformer` 分类单模型达 **Acc `0.8906` / MacroF1 `0.8876` / QWK `0.8478`**（较 DistilBERT 提升 **+7.26% Acc / +7.71% MacroF1 / +8.56% QWK**），剔除重复题干后的严格 Unseen 测试集（4,226/5,642）达 **Acc `0.8942` / MacroF1 `0.8973` / QWK `0.8567`**；跨架构 Stacking 进一步达 **Acc `0.8931` / MacroF1 `0.8902` / QWK `0.8518`**。有序任务上 `qdp_transformer`（3 seeds）达 `Acc 0.8293 ± 0.0031 / MacroF1 0.8285 / QWK 0.7878`（Score-MAE 下降 24.8%），跨架构 Stacking 刷新至 **Acc `0.8607` / MacroF1 `0.8581` / QWK `0.8221`**。
+  - **DT-QDC（中文驾考题，1.49 万题）**：无预训练轻量创新网络 `ms_attn_net` 回归较经典 `bilstm_attn` 实现 RMSE `0.1295 → 0.1227`、Spearman `0.5714 → 0.6592`、Level-MacroF1 `0.2602 → 0.3882`（**+12.80%**）；3 种子集成 RMSE 达 `0.1184`（优于 `tfidf_ridge` 的 `0.1187`）。跨架构 Stacking 刷新全场最高 **RMSE `0.1130` / MAE `0.0781` / Pearson `0.6834` / Spearman `0.7259` / R² `0.4496`**；5 级有序分类 Stacking 达 **Acc `0.4646` / MacroF1 `0.4515` / QWK `0.6589`**。
+  - **QDIFF（英文科学问答，2,768 训练题）**：`qdp_transformer` 分类单模型最高 **Acc `0.6842` / MacroF1 `0.6700`**（严格 Unseen 141/342 达 MacroF1 `0.5922`，领先 DistilBERT `0.5585` **+3.37%**）；DistilBERT CORAL 有序分类达 **Acc `0.7076` / MacroF1 `0.6897` / QWK `0.6459`**。
+- **消融实验结论**：
+  - **26 维教育心理测量特征**：在 RACE++ Ordinal（`ms_attn_net`）上，去除心理测量特征（`ms_attn_net_nopsych`）后从 `Acc 0.7358 / MacroF1 0.6830 / QWK 0.6375` 降至 `0.7118 / 0.6601 / 0.6065`，完整版带来 **+2.40% Acc / +2.29% MacroF1 / +3.10% QWK**；在 DT-QDC 回归上 Spearman 提升 **+0.0133**（`0.6592 vs 0.6459`）。
+  - **多任务排序与辅助有序损失**：在 DT-QDC 回归（`ms_attn_net`）上，去除多任务损失（`ms_attn_net_nomtl`）后 Level-MacroF1 从 `0.3882` 降至 `0.3636`，完整版带来 **+2.46% Level-MacroF1** 提升。
+  - **输入结构消融**：RACE++ 上 `q (0.6696) → qo (0.7067) → qoc (0.7470)` 累计提升 **+7.74% Acc / +12.76% QWK**；DT-QDC 上加入选项（`q → qo`）显著降低 RMSE（`0.1353 → 0.1295`）；QDIFF 简答题上 `q (0.6569)` 优于 `qc (0.6316)`，短参考答案会引入噪声。
+- **局限性与适用边界**：
+  - **`OrderedLogitHead + Balanced DRPS` 的样本均衡权衡**：在大样本均衡的 RACE++ 上 QWK 与连续分数误差大幅改善；但在小样本 QDIFF 与 5 级不均衡 DT-QDC 有序任务上，逆频率加权与 DRPS 会将预测向稀有档位偏移，使 Accuracy/MacroF1 低于纯 CORAL（DistilBERT CORAL `0.7076`、BERT CORAL `0.4519`）。
+  - **DT-QDC 短文本模型互补性**：规则较固定的驾考短文本上 `bert-base-chinese` 单模型 RMSE（`0.1173`）略低于 `qdp_transformer`（`0.1228`），但与 `ms_attn_net`（占 Stacking 权重 `25.9%`）及 `qdp_transformer` 强互补，融合后压低至 `0.1130`（R² `0.4496`）。
+  - **小验证集 Stacking 风险**：DT-QDC（val 1,493）与 RACE++（val 5,599）上 Stacking 全面最优；QDIFF 验证集仅 308 条，500 组 Dirichlet 权重搜索会轻度过拟合验证集（测试集 `0.6813` 略低于最优单模型 `0.7076`）。
 
 ### Loss 曲线
 
 <!-- LOSS_FIGURES_START -->
-> 待正式实验完成后自动插入各数据集主模型的 Loss 曲线（`results/figures/*.png`）。
+**dtqdc / qdp_transformer / regression / seed42**
+
+![dtqdc / qdp_transformer / regression / seed42](results/figures/dtqdc_qdp_transformer_regression_qo_seed42.png)
+
+**dtqdc / ms_attn_net / regression / seed42**
+
+![dtqdc / ms_attn_net / regression / seed42](results/figures/dtqdc_ms_attn_net_regression_qo_seed42.png)
+
+**dtqdc / transformer / regression / seed42**
+
+![dtqdc / transformer / regression / seed42](results/figures/dtqdc_transformer_regression_qo_seed42.png)
+
+**racepp / qdp_transformer / classification / seed42**
+
+![racepp / qdp_transformer / classification / seed42](results/figures/racepp_qdp_transformer_classification_qoc_seed42.png)
+
+**racepp / transformer / classification / seed42**
+
+![racepp / transformer / classification / seed42](results/figures/racepp_transformer_classification_qoc_seed42.png)
+
+**racepp / bilstm_attn / classification / seed42**
+
+![racepp / bilstm_attn / classification / seed42](results/figures/racepp_bilstm_attn_classification_qoc_seed42.png)
+
+**qdiff / qdp_transformer / classification / seed42**
+
+![qdiff / qdp_transformer / classification / seed42](results/figures/qdiff_qdp_transformer_classification_q_seed42.png)
+
+**qdiff / transformer / classification / seed42**
+
+![qdiff / transformer / classification / seed42](results/figures/qdiff_transformer_classification_q_seed42.png)
+
+**qdiff / bilstm_attn / classification / seed42**
+
+![qdiff / bilstm_attn / classification / seed42](results/figures/qdiff_bilstm_attn_classification_q_seed42.png)
+
 <!-- LOSS_FIGURES_END -->
 
 ### 本地验证结果（CPU 演示模型，单 seed，非最终多 seed 结果）

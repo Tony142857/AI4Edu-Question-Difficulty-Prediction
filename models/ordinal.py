@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional, Sequence
 
 import numpy as np
@@ -50,6 +51,38 @@ def compute_ordinal_pos_weights(labels: Sequence[int], num_classes: int, max_wei
     return torch.tensor(weights, dtype=torch.float32)
 
 
+def compute_ordinal_sample_class_weights(
+    labels: Sequence[int],
+    num_classes: int,
+    power: float = 0.5,
+    min_weight: float = 0.75,
+    max_weight: float = 1.5,
+) -> torch.Tensor:
+    """Compute mild, unskewed per-class sample weights normalized to mean 1.0.
+
+    Unlike boundary ``pos_weight = neg / pos``, sample-level weights keep the
+    Bayes-optimal cumulative probability threshold unbiased at 0.5 while gently
+    upweighting rarer difficulty classes (and equal exactly 1.0 on balanced data).
+    """
+    k = max(1, int(num_classes))
+    arr = np.asarray(list(labels), dtype=np.int64)
+    if arr.size == 0:
+        return torch.ones(k, dtype=torch.float32)
+    counts = np.bincount(np.clip(arr, 0, k - 1), minlength=k).astype(np.float64)
+    present = counts > 0
+    if not np.any(present):
+        return torch.ones(k, dtype=torch.float32)
+    total = float(counts.sum())
+    raw = np.ones(k, dtype=np.float64)
+    raw[present] = (total / (float(np.sum(present)) * counts[present])) ** float(power)
+    raw = np.clip(raw, float(min_weight), float(max_weight))
+    mean_present = float(np.mean(raw[present]))
+    if mean_present > 0:
+        raw[present] = raw[present] / mean_present
+    raw = np.clip(raw, float(min_weight), float(max_weight))
+    return torch.tensor(raw, dtype=torch.float32)
+
+
 class OrderedLogitHead(nn.Module):
     """Rank-consistent ordinal head with strictly increasing learnable cutpoints.
 
@@ -77,7 +110,8 @@ class OrderedLogitHead(nn.Module):
 
         # Parameterize strictly ordered cutpoints: tau_0 = first_cutpoint,
         # tau_j = tau_{j-1} + softplus(delta_{j-1}) + 1e-4
-        init_first = -0.5 * max(0, self.num_boundaries - 1)
+        # With delta_j = 0, softplus(0) = ln(2), so center cutpoints around 0.0.
+        init_first = -0.5 * math.log(2.0) * max(0, self.num_boundaries - 1)
         self.first_cutpoint = nn.Parameter(torch.tensor(float(init_first), dtype=torch.float32))
         if self.num_boundaries > 1:
             self.cutpoint_deltas = nn.Parameter(torch.zeros(self.num_boundaries - 1, dtype=torch.float32))
@@ -105,13 +139,16 @@ class BalancedOrdinalLoss(nn.Module):
     """Balanced cumulative BCE + Soft Discrete Ranked Probability Score (DRPS).
 
     Inspired by Balanced DRPS / OrderedLogitNN (Thuy et al., 2025): penalizes
-    distant ordinal errors quadratically while balancing rare boundary levels.
+    distant ordinal errors quadratically while gently reweighting rare classes
+    without shifting the cumulative 0.5 decision threshold when ``class_weight``
+    is supplied. ``pos_weight`` is retained for backward compatibility.
     """
 
     def __init__(
         self,
         num_classes: int,
         pos_weight: Optional[torch.Tensor] = None,
+        class_weight: Optional[torch.Tensor] = None,
         drps_weight: float = 0.3,
     ):
         super().__init__()
@@ -121,11 +158,30 @@ class BalancedOrdinalLoss(nn.Module):
             self.register_buffer("pos_weight", pos_weight.float().clone())
         else:
             self.register_buffer("pos_weight", None)
+        if class_weight is not None:
+            self.register_buffer("class_weight", class_weight.float().clone())
+        else:
+            self.register_buffer("class_weight", None)
 
     def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         logits_f = logits.float()
-        targets = coral_targets(labels, self.num_classes).to(logits_f.device)
+        labels_l = labels.long().to(logits_f.device)
+        targets = coral_targets(labels_l, self.num_classes).to(logits_f.device)
         pw = self.pos_weight.to(logits_f.device) if self.pos_weight is not None else None
+        if self.class_weight is not None:
+            cw = self.class_weight.to(logits_f.device)[labels_l.clamp(0, self.num_classes - 1)]
+            w_sum = cw.sum().clamp(min=1e-8)
+            bce_per = F.binary_cross_entropy_with_logits(
+                logits_f, targets, pos_weight=pw, reduction="none"
+            ).mean(dim=1)
+            bce = (bce_per * cw).sum() / w_sum
+            if self.drps_weight <= 0.0:
+                return bce
+            probs = torch.sigmoid(logits_f)
+            drps_per = ((probs - targets) ** 2).mean(dim=1)
+            drps = (drps_per * cw).sum() / w_sum
+            return bce + self.drps_weight * drps
+
         bce = F.binary_cross_entropy_with_logits(logits_f, targets, pos_weight=pw)
         if self.drps_weight <= 0.0:
             return bce

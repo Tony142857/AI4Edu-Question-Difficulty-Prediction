@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from utils import ensure_success_marker, is_run_complete, timestamp  # noqa: E402
+from utils import ensure_success_marker, is_run_complete, read_json, timestamp  # noqa: E402
 
 STAGES = [
     "core",
@@ -101,19 +101,19 @@ def build_experiments(stages: List[str]) -> List[dict]:
         )
         add(
             "racepp", "qdp_transformer", "ordinal", "qoc", SEEDS,
-            encoder="microsoft/deberta-v3-base", max_len=320, batch_size=8, grad_accum_steps=2,
+            encoder="roberta-base", max_len=320,
         )
         add(
             "racepp", "qdp_transformer", "classification", "qoc", [42],
-            encoder="microsoft/deberta-v3-base", max_len=320, batch_size=8, grad_accum_steps=2,
+            encoder="roberta-base", max_len=320,
         )
         add(
             "qdiff", "qdp_transformer", "ordinal", "q", [42, 43],
-            encoder="microsoft/deberta-v3-base", max_len=128,
+            encoder="roberta-base", max_len=128,
         )
         add(
             "qdiff", "qdp_transformer", "classification", "q", [42],
-            encoder="microsoft/deberta-v3-base", max_len=128,
+            encoder="roberta-base", max_len=128,
         )
 
     if "ablation" in stages:
@@ -226,16 +226,26 @@ def main(argv=None) -> int:
         b_dir = (backup_root / exp["name"]) if backup_root else None
         local_done = is_run_complete(out_dir)
         backup_done = bool(b_dir and is_run_complete(b_dir))
+        expected_enc = (exp.get("extra") or {}).get("encoder")
+        encoder_mismatch = False
         if (local_done or backup_done) and not args.force:
-            if local_done and not (out_dir / "_SUCCESS.json").exists():
-                ensure_success_marker(out_dir)
-            if backup_done and b_dir is not None and not (b_dir / "_SUCCESS.json").exists():
-                ensure_success_marker(b_dir)
-            where = "backup+local" if (local_done and backup_done) else ("backup" if backup_done else "local")
-            print(f"[{i}/{total}] SKIP (completed: {where}) {exp['name']}")
-            skipped += 1
-            continue
-        cmd = build_command(exp, args, out_dir, backup_dir=b_dir)
+            done_dir = out_dir if local_done else b_dir
+            if done_dir is not None and not _completed_encoder_matches(done_dir, expected_enc):
+                old_enc = _read_run_encoder(done_dir)
+                print(
+                    f"[{i}/{total}] RERUN (encoder changed: {old_enc} -> {expected_enc}) {exp['name']}"
+                )
+                encoder_mismatch = True
+            else:
+                if local_done and not (out_dir / "_SUCCESS.json").exists():
+                    ensure_success_marker(out_dir)
+                if backup_done and b_dir is not None and not (b_dir / "_SUCCESS.json").exists():
+                    ensure_success_marker(b_dir)
+                where = "backup+local" if (local_done and backup_done) else ("backup" if backup_done else "local")
+                print(f"[{i}/{total}] SKIP (completed: {where}) {exp['name']}")
+                skipped += 1
+                continue
+        cmd = build_command(exp, args, out_dir, backup_dir=b_dir, force_fresh=encoder_mismatch)
         print(f"\n===== [{i}/{total}] {exp['name']} =====")
         print("$ " + " ".join(cmd))
         sys.stdout.flush()
@@ -278,7 +288,34 @@ def main(argv=None) -> int:
     return 1 if failed else 0
 
 
-def build_command(exp: dict, args, out_dir: Path, backup_dir: Optional[Path] = None) -> List[str]:
+def _read_run_encoder(run_dir: Path) -> Optional[str]:
+    cfg_path = run_dir / "config.json"
+    if not cfg_path.exists():
+        return None
+    try:
+        cfg = read_json(cfg_path)
+    except Exception:
+        return None
+    val = cfg.get("encoder_name")
+    return str(val) if val is not None else None
+
+
+def _completed_encoder_matches(run_dir: Path, expected_encoder: Optional[str]) -> bool:
+    if not expected_encoder:
+        return True
+    actual = _read_run_encoder(run_dir)
+    if actual is None:
+        return True
+    return actual == str(expected_encoder)
+
+
+def build_command(
+    exp: dict,
+    args,
+    out_dir: Path,
+    backup_dir: Optional[Path] = None,
+    force_fresh: bool = False,
+) -> List[str]:
     cmd = [
         sys.executable,
         "-u",
@@ -327,7 +364,7 @@ def build_command(exp: dict, args, out_dir: Path, backup_dir: Optional[Path] = N
     has_ckpt = (out_dir / "checkpoint.pt").exists() or (
         backup_dir is not None and (backup_dir / "checkpoint.pt").exists()
     )
-    if has_ckpt and not getattr(args, "force", False):
+    if has_ckpt and not getattr(args, "force", False) and not force_fresh:
         cmd += ["--resume"]
     return cmd
 

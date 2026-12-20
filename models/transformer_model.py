@@ -14,23 +14,70 @@ import torch
 import torch.nn as nn
 
 
+def _is_protobuf_spm_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return (
+        "incompatible protobuf" in msg
+        or ("spm.model" in msg and "error parsing line" in msg)
+        or "sentencepiece_model.proto" in msg
+    )
+
+
 def get_tokenizer(encoder_name: str):
-    """Load a tokenizer, preferring the local cache (works offline after restore)."""
+    """Load a tokenizer, preferring local cache with force_download recovery."""
     from transformers import AutoTokenizer
 
+    last_err = None
     for use_fast in (True, False):
         try:
             return AutoTokenizer.from_pretrained(
                 encoder_name, local_files_only=True, use_fast=use_fast
             )
-        except Exception:
-            pass
+        except Exception as e:
+            last_err = e
+    if last_err is not None and _is_protobuf_spm_error(last_err):
+        raise RuntimeError(
+            f"Tokenizer load for '{encoder_name}' failed due to Protobuf/SentencePiece runtime mismatch "
+            f"({last_err}). Upgrade protobuf via: pip install -U \"protobuf>=7.36.1\""
+        ) from last_err
     for use_fast in (True, False):
         try:
             return AutoTokenizer.from_pretrained(encoder_name, use_fast=use_fast)
         except Exception as e:
             last_err = e
+    if last_err is not None and _is_protobuf_spm_error(last_err):
+        raise RuntimeError(
+            f"Tokenizer load for '{encoder_name}' failed due to Protobuf/SentencePiece runtime mismatch "
+            f"({last_err}). Upgrade protobuf via: pip install -U \"protobuf>=7.36.1\""
+        ) from last_err
+    print(f"[warn] tokenizer load failed for '{encoder_name}' ({last_err}); retrying with force_download=True ...")
+    for use_fast in (True, False):
+        try:
+            return AutoTokenizer.from_pretrained(
+                encoder_name, use_fast=use_fast, force_download=True
+            )
+        except Exception as e:
+            last_err = e
     raise last_err
+
+
+def load_pretrained_encoder(encoder_name: str):
+    """Load a Hugging Face AutoModel in float32 with corrupted-cache auto-recovery."""
+    from transformers import AutoModel
+
+    model = None
+    try:
+        model = AutoModel.from_pretrained(encoder_name, local_files_only=True)
+    except Exception:
+        pass
+    if model is None:
+        try:
+            model = AutoModel.from_pretrained(encoder_name)
+        except Exception as e:
+            print(f"[warn] failed to load '{encoder_name}' ({e}); retrying with force_download=True ...")
+            model = AutoModel.from_pretrained(encoder_name, force_download=True)
+    # Force fp32 master weights so mixed-precision autocast never truncates DeBERTa embeddings/rel-pos.
+    return model.float() if isinstance(model, nn.Module) else model
 
 
 class TransformerModel(nn.Module):
@@ -42,8 +89,6 @@ class TransformerModel(nn.Module):
         dropout: float = 0.1,
     ):
         super().__init__()
-        from transformers import AutoModel
-
         if task not in {"regression", "classification", "ordinal"}:
             raise ValueError(f"Unsupported task: {task}")
         self.encoder_name = encoder_name
@@ -54,12 +99,7 @@ class TransformerModel(nn.Module):
             if task == "regression"
             else (self.num_classes if task == "classification" else self.num_classes - 1)
         )
-        try:
-            # Fast path: use the local project cache without any network round-trip
-            # (after the first download, Transformer training works offline too).
-            self.encoder = AutoModel.from_pretrained(encoder_name, local_files_only=True)
-        except Exception:
-            self.encoder = AutoModel.from_pretrained(encoder_name)
+        self.encoder = load_pretrained_encoder(encoder_name)
         cfg = self.encoder.config
         hidden = (
             getattr(cfg, "hidden_size", None)

@@ -69,7 +69,7 @@ from models import (
     DifficultyRegressionLoss,
     NUM_PSYCH_FEATURES,
     build_model,
-    compute_ordinal_pos_weights,
+    compute_ordinal_sample_class_weights,
     coral_probs_np,
 )
 from models.features import FeatureScaler, extract_psychometric_features_batch
@@ -124,7 +124,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--amp_dtype", choices=["auto", "fp16", "bf16", "fp32"], default="auto")
-    parser.add_argument("--num_workers", type=int, default=0)
+    parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--out_dir", type=str, default=None)
     parser.add_argument("--resume", action="store_true")
@@ -233,7 +233,7 @@ def _default_qdp_encoder(dataset: str, cfg: dict) -> Optional[str]:
     if dataset == "dtqdc":
         return "hfl/chinese-roberta-wwm-ext"
     if dataset in ("racepp", "qdiff"):
-        return "microsoft/deberta-v3-base"
+        return "roberta-base"
     return cfg.get("default_encoder")
 
 
@@ -268,19 +268,35 @@ def _resolve(args: argparse.Namespace) -> dict:
             args.epochs = int(cfg.get("default_epochs", 10))
     if args.max_len is None:
         args.max_len = int(cfg.get("default_max_len", 128))
+    if args.encoder_name is None:
+        args.encoder_name = (
+            _default_qdp_encoder(args.dataset, cfg)
+            if args.model == "qdp_transformer"
+            else cfg.get("default_encoder")
+        )
+    vram_gb = _gpu_total_vram_gb() if (torch.cuda.is_available() and args.device != "cpu") else 0.0
+    is_deberta = "deberta" in str(args.encoder_name or "").lower()
     if args.batch_size is None:
-        if args.model == "qdp_transformer" and args.dataset == "racepp":
-            args.batch_size = 8
-        elif is_transformer:
+        if args.model == "qdp_transformer" and not is_deberta and vram_gb >= 20.0:
+            args.batch_size = 32
+        elif args.model == "qdp_transformer" and is_deberta:
+            args.batch_size = 16 if vram_gb >= 20.0 else 8
+        elif args.model == "qdp_transformer" and args.dataset == "racepp":
             args.batch_size = 16
+        elif is_transformer:
+            args.batch_size = 32 if (vram_gb >= 20.0 and args.dataset != "racepp") else 16
         else:
             args.batch_size = 64
     if args.grad_accum_steps is None:
-        args.grad_accum_steps = 2 if (args.model == "qdp_transformer" and args.dataset == "racepp") else 1
+        if args.model == "qdp_transformer" and args.dataset == "racepp":
+            args.grad_accum_steps = 1 if int(args.batch_size) >= 32 else 2
+        else:
+            args.grad_accum_steps = 1
     args.grad_accum_steps = max(1, int(args.grad_accum_steps))
     if args.lr is None:
         if is_transformer:
-            args.lr = 3e-5 if (args.model == "qdp_transformer" and args.dataset == "qdiff") else 2e-5
+            eff_bs = int(args.batch_size) * int(args.grad_accum_steps)
+            args.lr = 3e-5 if (args.model == "qdp_transformer" and (args.dataset == "qdiff" or eff_bs >= 32)) else 2e-5
         else:
             args.lr = 1e-3
     if args.weight_decay is None:
@@ -294,12 +310,8 @@ def _resolve(args: argparse.Namespace) -> dict:
         args.dropout = 0.1 if is_transformer else 0.3
     if args.min_freq is None:
         args.min_freq = int(cfg.get("min_freq", 2))
-    if args.encoder_name is None:
-        args.encoder_name = (
-            _default_qdp_encoder(args.dataset, cfg)
-            if args.model == "qdp_transformer"
-            else cfg.get("default_encoder")
-        )
+    if args.num_workers is None:
+        args.num_workers = 2 if (torch.cuda.is_available() and args.device != "cpu" and platform.system() == "Linux") else 0
     if args.balance_train is None:
         args.balance_train = bool(cfg.get("balance_train_default", False))
     if args.monitor is None:
@@ -307,26 +319,45 @@ def _resolve(args: argparse.Namespace) -> dict:
     if args.scheduler is None:
         args.scheduler = "cosine" if is_innovative else "linear"
     if args.llrd is None:
-        args.llrd = 0.9 if args.model == "qdp_transformer" else 1.0
+        args.llrd = 0.95 if args.model == "qdp_transformer" else 1.0
     if args.head_lr_mult is None:
-        args.head_lr_mult = 5.0 if args.model == "qdp_transformer" else 1.0
+        args.head_lr_mult = 2.5 if args.model == "qdp_transformer" else 1.0
     if args.reg_loss is None:
-        args.reg_loss = "huber" if is_innovative else "mse"
+        args.reg_loss = "mse" if args.model == "qdp_transformer" else ("huber" if is_innovative else "mse")
     if args.use_psych_features is None:
         args.use_psych_features = bool(is_innovative)
     if args.rank_loss_weight is None:
-        args.rank_loss_weight = 0.25 if (is_innovative and task == "regression") else 0.0
+        if args.model == "qdp_transformer" and task == "regression":
+            args.rank_loss_weight = 0.03
+        elif is_innovative and task == "regression":
+            args.rank_loss_weight = 0.25
+        else:
+            args.rank_loss_weight = 0.0
     if args.aux_ordinal_weight is None:
-        args.aux_ordinal_weight = 0.15 if (is_innovative and task == "regression" and num_classes > 1) else 0.0
+        if args.model == "qdp_transformer" and task == "regression" and num_classes > 1:
+            args.aux_ordinal_weight = 0.02
+        elif is_innovative and task == "regression" and num_classes > 1:
+            args.aux_ordinal_weight = 0.15
+        else:
+            args.aux_ordinal_weight = 0.0
     if args.drps_weight is None:
-        args.drps_weight = 0.3 if (is_innovative and task == "ordinal") else 0.0
+        if args.model == "qdp_transformer" and task == "ordinal":
+            args.drps_weight = 0.2
+        elif is_innovative and task == "ordinal":
+            args.drps_weight = 0.3
+        else:
+            args.drps_weight = 0.0
     if args.ordinal_balanced is None:
         args.ordinal_balanced = bool(is_innovative and task == "ordinal")
     if args.grad_checkpointing is None:
-        args.grad_checkpointing = bool(
+        needs_gc = (
             args.model == "qdp_transformer"
             and (int(args.max_len) >= 256 or "deberta" in str(args.encoder_name or "").lower())
         )
+        if needs_gc and torch.cuda.is_available():
+            args.grad_checkpointing = bool(_gpu_total_vram_gb() < 20.0)
+        else:
+            args.grad_checkpointing = bool(needs_gc)
 
     args.task = task
     args.input_mode = input_mode
@@ -832,31 +863,149 @@ class _TransformerDataset(Dataset):
         return item
 
 
+def _collate_transformer(batch: List[dict]) -> dict:
+    """Dynamically trim trailing all-padding positions to a multiple of 8 per batch."""
+    input_ids = torch.stack([b["input_ids"] for b in batch], dim=0)
+    attention_mask = torch.stack([b["attention_mask"] for b in batch], dim=0)
+    labels = torch.stack([b["labels"] for b in batch], dim=0)
+    seq_len = int(input_ids.size(1))
+    if seq_len > 0:
+        max_valid = int(attention_mask.sum(dim=1).max().item())
+        padded = min(seq_len, max(8, ((max_valid + 7) // 8) * 8))
+        input_ids = input_ids[:, :padded]
+        attention_mask = attention_mask[:, :padded]
+    out = {
+        "input_ids": input_ids,
+        "attention_mask": attention_mask,
+        "labels": labels,
+    }
+    if "features" in batch[0]:
+        out["features"] = torch.stack([b["features"] for b in batch], dim=0)
+    if "aux_labels" in batch[0]:
+        out["aux_labels"] = torch.stack([b["aux_labels"] for b in batch], dim=0)
+    return out
+
+
+def _make_length_bucketed_order(
+    lengths: np.ndarray,
+    batch_size: int,
+    mega_mult: int = 50,
+) -> List[int]:
+    """Shuffle indices into megabatches sorted by length, then shuffle batch order.
+
+    Reduces intra-batch padding waste significantly for dynamic padding while
+    preserving stochastic gradient diversity across batches and remaining a plain
+    index permutation compatible with exact mid-epoch checkpoint resume.
+    """
+    n = int(len(lengths))
+    if n <= 1:
+        return list(range(n))
+    bs = max(1, int(batch_size))
+    perm = np.random.permutation(n)
+    mega = max(bs * max(1, int(mega_mult)), bs)
+    chunks: List[np.ndarray] = []
+    for start in range(0, n, mega):
+        window = perm[start : start + mega]
+        window_sorted = window[np.argsort(-lengths[window], kind="stable")]
+        for b_start in range(0, len(window_sorted), bs):
+            chunks.append(window_sorted[b_start : b_start + bs])
+    chunk_perm = np.random.permutation(len(chunks))
+    order: List[int] = []
+    for ci in chunk_perm:
+        order.extend(int(x) for x in chunks[int(ci)])
+    return order
+
+
+def _make_adamw(params_or_groups, device: torch.device, **kwargs) -> Tuple[torch.optim.Optimizer, bool]:
+    """Use CUDA fused AdamW kernel when available for higher GPU utilization."""
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(params_or_groups, fused=True, **kwargs), True
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params_or_groups, **kwargs), False
+
+
+def _gpu_total_vram_gb() -> float:
+    if not torch.cuda.is_available():
+        return 0.0
+    try:
+        return float(torch.cuda.get_device_properties(0).total_memory) / 1e9
+    except Exception:
+        try:
+            _, total_b = torch.cuda.mem_get_info()
+            return float(total_b) / 1e9
+        except Exception:
+            return 0.0
+
+
+def _configure_cuda_perf(device: torch.device) -> bool:
+    """Enable TF32 on Ampere/Ada+ CUDA GPUs (L4/A100/RTX 30/40) for fast stable FP32 matmuls."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability(0)
+        if major < 8:
+            return False
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+        return True
+    except Exception:
+        return False
+
+
+def _state_dict_is_finite(state_dict: Optional[dict]) -> bool:
+    if not isinstance(state_dict, dict):
+        return False
+    for val in state_dict.values():
+        if torch.is_tensor(val) and val.is_floating_point():
+            if not bool(torch.isfinite(val).all().item()):
+                return False
+    return True
+
+
+def _native_bf16_supported() -> bool:
+    """Return True only when the CUDA GPU supports hardware BF16 (sm_80+, not T4 emulation)."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability(0)
+        if major < 8:
+            return False
+    except Exception:
+        pass
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+    except Exception:
+        return False
+
+
 def _resolve_amp(device: torch.device, amp_enabled: bool, amp_dtype: str, encoder_name: Optional[str]):
     if not (amp_enabled and device.type == "cuda"):
         return False, torch.float32, False
     enc_low = str(encoder_name or "").lower()
-    bf16_ok = False
-    try:
-        bf16_ok = bool(torch.cuda.is_bf16_supported())
-    except Exception:
-        bf16_ok = False
+    bf16_ok = _native_bf16_supported()
 
     if amp_dtype == "fp32":
         return False, torch.float32, False
     if amp_dtype == "bf16":
         if bf16_ok:
             return True, torch.bfloat16, False
-        print("[warn] --amp_dtype bf16 requested but GPU does not support BF16; falling back to fp16.")
+        print("[warn] --amp_dtype bf16 requested but GPU lacks native BF16; falling back to fp16.")
         return True, torch.float16, True
     if amp_dtype == "fp16":
         return True, torch.float16, True
     # auto
+    if "deberta" in enc_low:
+        # DeBERTa-v3 in transformers 5.x can hit NaN under both FP16 (T4) and BF16 (L4);
+        # FP32 (+ TF32 on sm_80+ GPUs) is numerically rock-solid and fast on Tensor Cores.
+        return False, torch.float32, False
     if bf16_ok:
         return True, torch.bfloat16, False
-    if "deberta" in enc_low:
-        # DeBERTa-v3 disentangled attention frequently overflows in pure fp16 on T4/sm_75.
-        return False, torch.float32, False
     return True, torch.float16, True
 
 
@@ -909,7 +1058,9 @@ def _resume_mismatch(old_cfg: dict, new_cfg: dict) -> List[str]:
             mismatches.append(key)
     if old_cfg.get("monitor") is not None and str(old_cfg.get("monitor")) != str(new_cfg.get("monitor")):
         mismatches.append("monitor")
-    if old_cfg.get("model_kwargs") != new_cfg.get("model_kwargs"):
+    old_mk = {k: v for k, v in (old_cfg.get("model_kwargs") or {}).items() if k != "grad_checkpointing"}
+    new_mk = {k: v for k, v in (new_cfg.get("model_kwargs") or {}).items() if k != "grad_checkpointing"}
+    if old_mk != new_mk:
         mismatches.append("model_kwargs")
     old_h = old_cfg.get("resolved_hyperparams") or {}
     new_h = new_cfg.get("resolved_hyperparams") or {}
@@ -1096,6 +1247,7 @@ def _run_neural(
             "本地 GPU 训练请先运行： .venv/Scripts/python.exe scripts/local_env.py --install_cuda\n"
             "Colab 请在“代码执行程序 -> 更改运行时类型”选择 GPU；或改用 --device cpu。"
         )
+    tf32_on = _configure_cuda_perf(device)
     amp, amp_dtype, use_scaler = _resolve_amp(device, bool(args.amp), args.amp_dtype, args.encoder_name)
     if device.type == "cuda":
         try:
@@ -1103,7 +1255,8 @@ def _run_neural(
             dtype_label = str(amp_dtype).replace("torch.", "") if amp else "fp32"
             print(
                 f"[gpu] {torch.cuda.get_device_name(0)} | VRAM {total_b / 1e9:.1f} GB"
-                f" | free {free_b / 1e9:.1f} GB | AMP={dtype_label} | grad_accum={args.grad_accum_steps}"
+                f" | free {free_b / 1e9:.1f} GB | AMP={dtype_label} | TF32={tf32_on} "
+                f"| grad_accum={args.grad_accum_steps} | gc={bool(args.grad_checkpointing)}"
             )
         except Exception:
             pass
@@ -1141,6 +1294,7 @@ def _run_neural(
     tokenizer_name = None
     encoder_name = None
     train_collate = None
+    train_seq_lengths: Optional[np.ndarray] = None
     if args.model in ("bilstm", "bilstm_attn", "ms_attn_net"):
         vocab = build_vocab(texts["train"], max_size=int(args.max_vocab), min_freq=int(args.min_freq))
 
@@ -1197,6 +1351,7 @@ def _run_neural(
         train_ids, train_mask = tokenize_texts(texts["train"], encoder_name, int(args.max_len))
         val_ids, val_mask = tokenize_texts(texts["val"], encoder_name, int(args.max_len))
         test_ids, test_mask = tokenize_texts(texts["test"], encoder_name, int(args.max_len))
+        train_seq_lengths = train_mask.sum(dim=1).cpu().numpy()
         print(f"[tokenize] done in {format_seconds(time.time() - t_tok)}")
         label_dtype = torch.float32 if task == "regression" else torch.long
         train_ds = _TransformerDataset(
@@ -1218,13 +1373,17 @@ def _run_neural(
             torch.tensor(y_test, dtype=label_dtype),
             features=torch.from_numpy(feat_test) if feat_test is not None else None,
         )
+        train_collate = _collate_transformer
+        eval_batch_size = int(args.batch_size) * 2 if device.type == "cuda" else int(args.batch_size)
         val_loader = DataLoader(
-            val_ds, batch_size=int(args.batch_size), shuffle=False,
+            val_ds, batch_size=eval_batch_size, shuffle=False,
             num_workers=int(args.num_workers), pin_memory=device.type == "cuda",
+            collate_fn=_collate_transformer,
         )
         test_loader = DataLoader(
-            test_ds, batch_size=int(args.batch_size), shuffle=False,
+            test_ds, batch_size=eval_batch_size, shuffle=False,
             num_workers=int(args.num_workers), pin_memory=device.type == "cuda",
+            collate_fn=_collate_transformer,
         )
         model_kwargs = {
             "encoder_name": encoder_name,
@@ -1237,6 +1396,7 @@ def _run_neural(
             model_kwargs["use_psych_features"] = use_psych
             model_kwargs["aux_ordinal"] = use_aux_ordinal
             model_kwargs["grad_checkpointing"] = bool(args.grad_checkpointing and device.type == "cuda")
+            model_kwargs["residual_pool"] = True
     else:
         raise ValueError(f"Unsupported neural model: {args.model}")
 
@@ -1254,8 +1414,8 @@ def _run_neural(
         else:
             criterion = _SigmoidLoss(nn.SmoothL1Loss(beta=0.08))
         if use_aux_ordinal:
-            pos_w_aux = compute_ordinal_pos_weights(train_df["class_label"].astype(int).values, K)
-            aux_criterion = BalancedOrdinalLoss(K, pos_weight=pos_w_aux, drps_weight=0.2)
+            cls_w_aux = compute_ordinal_sample_class_weights(train_df["class_label"].astype(int).values, K)
+            aux_criterion = BalancedOrdinalLoss(K, class_weight=cls_w_aux, drps_weight=0.2)
     elif task == "classification":
         weight = None
         if args.class_weight:
@@ -1263,12 +1423,12 @@ def _run_neural(
         criterion = nn.CrossEntropyLoss(weight=weight, label_smoothing=float(args.label_smoothing))
     else:
         if args.ordinal_balanced or float(args.drps_weight) > 0.0:
-            pos_w = (
-                compute_ordinal_pos_weights(train_df["class_label"].astype(int).values, K)
+            cls_w = (
+                compute_ordinal_sample_class_weights(train_df["class_label"].astype(int).values, K)
                 if args.ordinal_balanced
                 else None
             )
-            criterion = BalancedOrdinalLoss(K, pos_weight=pos_w, drps_weight=float(args.drps_weight))
+            criterion = BalancedOrdinalLoss(K, class_weight=cls_w, drps_weight=float(args.drps_weight))
         else:
             criterion = CoralLoss(K)
 
@@ -1296,12 +1456,6 @@ def _run_neural(
     set_seed(args.seed)
     model = build_model(args.model, **model_kwargs).to(device)
     params = _count_params(model)
-    print(
-        f"[setup] dataset={args.dataset} model={args.model} task={task} input={args.input_mode} "
-        f"seed={args.seed} device={device} params={params:,} "
-        f"splits={ {k: len(v) for k, v in splits.items()} }"
-    )
-
     if args.model == "qdp_transformer" and hasattr(model, "get_llrd_param_groups"):
         param_groups = model.get_llrd_param_groups(
             base_lr=float(args.lr),
@@ -1309,9 +1463,18 @@ def _run_neural(
             llrd=float(args.llrd),
             head_lr_mult=float(args.head_lr_mult),
         )
-        optimizer = torch.optim.AdamW(param_groups)
+        optimizer, fused_opt = _make_adamw(param_groups, device)
     else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
+        optimizer, fused_opt = _make_adamw(
+            model.parameters(), device, lr=float(args.lr), weight_decay=float(args.weight_decay)
+        )
+    print(
+        f"[setup] dataset={args.dataset} model={args.model} task={task} input={args.input_mode} "
+        f"seed={args.seed} device={device} params={params:,} "
+        f"bs={args.batch_size}x{args.grad_accum_steps} lr={args.lr:.2e} "
+        f"workers={args.num_workers} fused_opt={fused_opt} "
+        f"splits={ {k: len(v) for k, v in splits.items()} }"
+    )
 
     accum_steps = max(1, int(args.grad_accum_steps))
     batches_per_epoch = max(1, math.ceil(len(train_ds) / int(args.batch_size)))
@@ -1353,6 +1516,23 @@ def _run_neural(
                     + "); discarding old checkpoint and starting this run from scratch."
                 )
                 _discard_training_state(out_dir)
+                ckpt = None
+            elif (not _state_dict_is_finite(ckpt.get("model_state"))) or (
+                bool(ckpt.get("in_epoch", False)) and not math.isfinite(float(ckpt.get("running_loss", 0.0)))
+            ):
+                print(
+                    "[warn] resume checkpoint contains non-finite weights/loss; "
+                    "discarding corrupted checkpoint and starting this run from scratch."
+                )
+                _discard_training_state(out_dir)
+                if args.backup_dir:
+                    b_ckpt = Path(args.backup_dir) / "checkpoint.pt"
+                    if b_ckpt.exists():
+                        try:
+                            b_ckpt.unlink()
+                            print(f"[cleanup] removed corrupted backup checkpoint: {b_ckpt}")
+                        except OSError as e:
+                            print(f"[warn] could not remove corrupted backup checkpoint {b_ckpt}: {e}")
                 ckpt = None
         except Exception as e:
             print(
@@ -1445,7 +1625,10 @@ def _run_neural(
                 seen = resume_seen
                 resume_mid_epoch = False
             else:
-                epoch_order = np.random.permutation(len(train_ds)).tolist()
+                if train_seq_lengths is not None:
+                    epoch_order = _make_length_bucketed_order(train_seq_lengths, int(args.batch_size))
+                else:
+                    epoch_order = np.random.permutation(len(train_ds)).tolist()
                 start_sample_idx = 0
                 running_loss = 0.0
                 seen = 0
@@ -1464,6 +1647,11 @@ def _run_neural(
                 epoch_loader = DataLoader(epoch_ds, **loader_kwargs)
                 n_batches = len(epoch_loader)
                 optimizer.zero_grad(set_to_none=True)
+                epoch_loop_t0 = time.time()
+                last_log_ts = epoch_loop_t0
+                samples_this_pass = 0
+                nonfinite_streak = 0
+                accum_invalid = False
 
                 for b_idx, batch in enumerate(epoch_loader):
                     input_ids, attention_mask, labels, features, aux_labels = _unpack_batch(batch, device)
@@ -1474,6 +1662,21 @@ def _run_neural(
                             aux_logits = getattr(model, "last_aux_logits", None)
                             if aux_logits is not None:
                                 loss = loss + float(args.aux_ordinal_weight) * aux_criterion(aux_logits, aux_labels)
+                    loss_val = float(loss.detach().item())
+                    if not math.isfinite(loss_val):
+                        nonfinite_streak += 1
+                        accum_invalid = True
+                        optimizer.zero_grad(set_to_none=True)
+                        print(
+                            f"[warn] non-finite loss ({loss_val}) at epoch {epoch} batch {b_idx + 1}/{n_batches} "
+                            f"(streak={nonfinite_streak}); skipping update.",
+                            flush=True,
+                        )
+                        if nonfinite_streak >= 5:
+                            raise RuntimeError(
+                                f"Aborting run due to {nonfinite_streak} consecutive non-finite loss/gradient steps."
+                            )
+                        continue
                     loss_scaled = loss / float(accum_steps)
                     if amp and scaler is not None:
                         scaler.scale(loss_scaled).backward()
@@ -1481,24 +1684,70 @@ def _run_neural(
                         loss_scaled.backward()
 
                     bs = int(labels.shape[0])
-                    running_loss += float(loss.item()) * bs
+                    running_loss += loss_val * bs
                     seen += bs
+                    samples_this_pass += bs
+                    now_ts = time.time()
+                    if (now_ts - last_log_ts) >= 25.0 and (b_idx + 1) < n_batches:
+                        elapsed_ep = max(1e-6, now_ts - epoch_loop_t0)
+                        rate = samples_this_pass / elapsed_ep
+                        rem_samples = max(0, len(train_ds) - seen)
+                        eta_sec = rem_samples / max(1e-6, rate)
+                        pct = 100.0 * seen / max(1, len(train_ds))
+                        print(
+                            f"[epoch {epoch:02d}/{args.epochs}] {seen}/{len(train_ds)} ({pct:.1f}%) "
+                            f"loss={running_loss / max(1, seen):.4f} speed={rate:.1f} samples/s "
+                            f"eta={format_seconds(eta_sec)}",
+                            flush=True,
+                        )
+                        last_log_ts = now_ts
 
                     is_last_batch = (b_idx + 1) == n_batches
                     is_accum_boundary = ((b_idx + 1) % accum_steps == 0) or is_last_batch
                     if is_accum_boundary:
-                        if amp and scaler is not None:
+                        optim_stepped = True
+                        if accum_invalid:
+                            accum_invalid = False
+                            optim_stepped = False
+                            optimizer.zero_grad(set_to_none=True)
+                        elif amp and scaler is not None:
                             if args.grad_clip and args.grad_clip > 0:
                                 scaler.unscale_(optimizer)
                                 torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
+                            scale_before = scaler.get_scale()
                             scaler.step(optimizer)
                             scaler.update()
+                            optim_stepped = scaler.get_scale() >= scale_before
+                            if optim_stepped:
+                                nonfinite_streak = 0
                         else:
                             if args.grad_clip and args.grad_clip > 0:
-                                torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
-                            optimizer.step()
+                                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float(args.grad_clip))
+                                grad_ok = bool(torch.isfinite(grad_norm).all().item())
+                            else:
+                                grad_ok = all(
+                                    bool(torch.isfinite(p.grad).all().item())
+                                    for p in model.parameters()
+                                    if p.grad is not None
+                                )
+                            if grad_ok:
+                                optimizer.step()
+                                nonfinite_streak = 0
+                            else:
+                                optim_stepped = False
+                                nonfinite_streak += 1
+                                print(
+                                    f"[warn] non-finite gradient at epoch {epoch} batch {b_idx + 1}/{n_batches} "
+                                    f"(streak={nonfinite_streak}); skipping optimizer step.",
+                                    flush=True,
+                                )
+                                optimizer.zero_grad(set_to_none=True)
+                                if nonfinite_streak >= 5:
+                                    raise RuntimeError(
+                                        f"Aborting run due to {nonfinite_streak} consecutive non-finite loss/gradient steps."
+                                    )
                         optimizer.zero_grad(set_to_none=True)
-                        if scheduler is not None:
+                        if scheduler is not None and optim_stepped:
                             scheduler.step()
                         global_optim_step += 1
 
@@ -1507,36 +1756,39 @@ def _run_neural(
                             time_due = args.save_every_minutes > 0 and ((time.time() - last_save_ts) >= float(args.save_every_minutes) * 60.0)
                             if stop_requested or step_due or time_due:
                                 if args.save_full_checkpoint:
-                                    _save_full_checkpoint(
-                                        ckpt_path,
-                                        model,
-                                        optimizer,
-                                        scheduler,
-                                        scaler,
-                                        epoch=epoch,
-                                        best_metric=best_metric,
-                                        best_epoch=best_epoch,
-                                        history=history,
-                                        val_metrics=best_val_metrics,
-                                        config=config,
-                                        vocab=vocab,
-                                        monitor=monitor,
-                                        patience_counter=patience_counter,
-                                        best_val_metrics=best_val_metrics,
-                                        feature_scaler_dict=feature_scaler_dict,
-                                        in_epoch=True,
-                                        epoch_order=epoch_order,
-                                        epoch_samples_seen=seen,
-                                        running_loss=running_loss,
-                                        seen=seen,
-                                        global_optim_step=global_optim_step,
-                                    )
-                                    _sync_backup(out_dir, args.backup_dir, ["checkpoint.pt", "config.json"])
+                                    if math.isfinite(running_loss) and _state_dict_is_finite(model.state_dict()):
+                                        _save_full_checkpoint(
+                                            ckpt_path,
+                                            model,
+                                            optimizer,
+                                            scheduler,
+                                            scaler,
+                                            epoch=epoch,
+                                            best_metric=best_metric,
+                                            best_epoch=best_epoch,
+                                            history=history,
+                                            val_metrics=best_val_metrics,
+                                            config=config,
+                                            vocab=vocab,
+                                            monitor=monitor,
+                                            patience_counter=patience_counter,
+                                            best_val_metrics=best_val_metrics,
+                                            feature_scaler_dict=feature_scaler_dict,
+                                            in_epoch=True,
+                                            epoch_order=epoch_order,
+                                            epoch_samples_seen=seen,
+                                            running_loss=running_loss,
+                                            seen=seen,
+                                            global_optim_step=global_optim_step,
+                                        )
+                                        _sync_backup(out_dir, args.backup_dir, ["checkpoint.pt", "config.json"])
+                                        print(
+                                            f"[checkpoint] mid-epoch saved: epoch={epoch} samples={seen}/{len(train_ds)} "
+                                            f"step={global_optim_step}"
+                                        )
+                                    else:
+                                        print("[warn] skipping mid-epoch checkpoint save because loss or weights are non-finite.")
                                 last_save_ts = time.time()
-                                print(
-                                    f"[checkpoint] mid-epoch saved: epoch={epoch} samples={seen}/{len(train_ds)} "
-                                    f"step={global_optim_step}"
-                                )
                                 if stop_requested:
                                     raise SystemExit(130)
 

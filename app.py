@@ -30,8 +30,12 @@ MODEL_ZH = {
     "bilstm": "Bi-LSTM",
     "bilstm_attn": "Bi-LSTM + Attention",
     "ms_attn_net": "MS-AttnNet（多尺度CNN+BiLSTM+心理测量融合）",
+    "ms_attn_net_nopsych": "MS-AttnNet（消融：无心理测量特征）",
+    "ms_attn_net_nomtl": "MS-AttnNet（消融：无多任务排序损失）",
     "transformer": "Transformer 微调",
     "qdp_transformer": "QDP-Transformer（多层池化+心理测量融合+LLRD）",
+    "qdp_transformer_nopsych": "QDP-Transformer（消融：无心理测量特征）",
+    "qdp_transformer_nomtl": "QDP-Transformer（消融：无多任务排序损失）",
 }
 TASK_ZH = {"regression": "回归 0–1", "classification": "分类", "ordinal": "有序分类（CORAL）"}
 INPUT_MODE_ZH = {
@@ -526,7 +530,7 @@ def page_info() -> None:
 - **CORAL / OrderedLogit 有序分类（改进）**：`OrderedLogitHead` 参数化严格递增阈值并结合 Balanced DRPS 损失，
   保证累积边界概率单调一致并缓解稀有难度档位不均衡。
 - **Transformer / QDP-Transformer（旗舰创新）**：在标准 BERT/DistilBERT 微调基础上，引入
-  `hfl/chinese-roberta-wwm-ext`（中文）与 `microsoft/deberta-v3-base`（英文）、加权多层池化、
+  `hfl/chinese-roberta-wwm-ext`（中文）与 `roberta-base`（英文，亦可经 `--encoder_name` 切换 `microsoft/deberta-v3-base`）、加权多层池化、
   token 注意力池化、心理测量特征门控融合、多任务排序+辅助有序损失以及分层学习率衰减（LLRD）。
 - **Seed 集成 & 跨架构 Stacking**：同配置多种子预测平均；以及基于验证集最优非负权重的多模型家族协同融合。
 

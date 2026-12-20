@@ -2,7 +2,7 @@
 # so Colab's preinstalled CUDA-enabled PyTorch is preserved without conflicts).
 transformers>=4.44.0
 sentencepiece>=0.1.99
-protobuf>=3.20.0
+protobuf>=7.36.1
 accelerate>=0.30.0
 safetensors>=0.4.0
 pyarrow>=14.0.0

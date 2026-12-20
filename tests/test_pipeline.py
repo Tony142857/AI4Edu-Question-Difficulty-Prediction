@@ -757,6 +757,8 @@ def test_qdp_transformer_tiny(tmp_path, task):
     assert not (out / "checkpoint.pt").exists()
     assert is_run_complete(out)
     assert (out / "predictions_val.csv").exists()
+    cfg = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert cfg["model_kwargs"]["residual_pool"] is True
     predictor = Predictor.load(out / "best_model.pt", device="cpu")
     res = predictor.predict_components(["What is 2 + 2?"], ["3\n4\n5\n6"], [""])[0]
     assert 0.0 <= res["score"] <= 1.0
@@ -877,3 +879,406 @@ def test_colab_bundle_and_notebook_valid(tmp_path):
     assert "models/qdp_transformer.py" in names
     assert "colab/QDP_Colab_Training.ipynb" in names
     assert not any(n.startswith(("data/raw/", "data/processed/", ".venv/", ".cache/", "saved_models/")) for n in names)
+
+
+def test_sample_class_weights_and_balanced_ordinal_loss():
+    from models.ordinal import BalancedOrdinalLoss, compute_ordinal_sample_class_weights
+
+    # Balanced training split must receive exact weight 1.0 per class (zero threshold bias).
+    w_bal = compute_ordinal_sample_class_weights([0, 0, 1, 1, 2, 2], num_classes=3)
+    assert torch.allclose(w_bal, torch.ones(3), atol=1e-6)
+
+    # Imbalanced split stays mildly bounded within [0.75, 1.5] and finite.
+    labels = [0] * 100 + [1] * 100 + [2] * 15
+    w_imb = compute_ordinal_sample_class_weights(labels, num_classes=3)
+    assert w_imb.shape == (3,)
+    assert float(w_imb.min()) >= 0.75 - 1e-6
+    assert float(w_imb.max()) <= 1.5 + 1e-6
+    assert float(w_imb[2]) > float(w_imb[0])
+
+    crit = BalancedOrdinalLoss(num_classes=3, class_weight=w_imb, drps_weight=0.3)
+    logits = torch.randn(6, 2, requires_grad=True)
+    y = torch.tensor([0, 0, 1, 1, 2, 2])
+    loss = crit(logits, y)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+
+def test_load_pretrained_encoder_recovers_from_corrupt_cache(monkeypatch):
+    import transformers
+    from models.transformer_model import load_pretrained_encoder
+
+    calls = []
+    sentinel = object()
+
+    def fake_from_pretrained(name, local_files_only=False, force_download=False, **kwargs):
+        calls.append((name, local_files_only, force_download))
+        if force_download:
+            return sentinel
+        raise RuntimeError("Error while deserializing header: header too large")
+
+    monkeypatch.setattr(transformers.AutoModel, "from_pretrained", staticmethod(fake_from_pretrained))
+    res = load_pretrained_encoder("dummy/model")
+    assert res is sentinel
+    assert calls == [
+        ("dummy/model", True, False),
+        ("dummy/model", False, False),
+        ("dummy/model", False, True),
+    ]
+
+
+def test_run_colab_hf_cache_not_on_drive():
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import run_colab
+
+    hf_dir = run_colab.get_hf_cache_dir()
+    assert "/content/drive" not in hf_dir.as_posix()
+
+
+def test_resolve_amp_prefers_native_fp16_on_t4_and_bf16_on_l4(monkeypatch):
+    cuda_dev = torch.device("cuda")
+
+    # Simulate Tesla T4 (sm_75, no hardware BF16)
+    monkeypatch.setattr(train, "_native_bf16_supported", lambda: False)
+    amp_b, dt_b, sc_b = train._resolve_amp(cuda_dev, True, "auto", "bert-base-chinese")
+    assert (amp_b, dt_b, sc_b) == (True, torch.float16, True)
+    amp_d, dt_d, sc_d = train._resolve_amp(cuda_dev, True, "auto", "microsoft/deberta-v3-base")
+    assert (amp_d, dt_d, sc_d) == (False, torch.float32, False)
+
+    # Simulate L4 / A100 (sm_80+, hardware BF16)
+    monkeypatch.setattr(train, "_native_bf16_supported", lambda: True)
+    amp_lb, dt_lb, sc_lb = train._resolve_amp(cuda_dev, True, "auto", "bert-base-chinese")
+    assert (amp_lb, dt_lb, sc_lb) == (True, torch.bfloat16, False)
+    # DeBERTa-v3 in transformers 5.x stays in FP32 (+ TF32) under auto even on L4/A100 to prevent NaN.
+    amp_l, dt_l, sc_l = train._resolve_amp(cuda_dev, True, "auto", "microsoft/deberta-v3-base")
+    assert (amp_l, dt_l, sc_l) == (False, torch.float32, False)
+    # Explicit override remains respected.
+    amp_exp, dt_exp, sc_exp = train._resolve_amp(cuda_dev, True, "bf16", "microsoft/deberta-v3-base")
+    assert (amp_exp, dt_exp, sc_exp) == (True, torch.bfloat16, False)
+
+
+def test_qdp_transformer_calibrated_defaults_and_inits():
+    from models.features import GatedFeatureFusion
+    from models.ordinal import OrderedLogitHead
+
+    res_qdp_reg = train._resolve(
+        train.parse_args(["--dataset", "sample", "--model", "qdp_transformer", "--task", "regression"])
+    )["args"]
+    assert res_qdp_reg.llrd == 0.95
+    assert res_qdp_reg.head_lr_mult == 2.5
+    assert res_qdp_reg.reg_loss == "mse"
+    assert res_qdp_reg.rank_loss_weight == 0.03
+    assert res_qdp_reg.aux_ordinal_weight == 0.02
+
+    res_qdp_ord = train._resolve(
+        train.parse_args(["--dataset", "sample", "--model", "qdp_transformer", "--task", "ordinal"])
+    )["args"]
+    assert res_qdp_ord.llrd == 0.95
+    assert res_qdp_ord.head_lr_mult == 2.5
+    assert res_qdp_ord.drps_weight == 0.2
+
+    res_ms_reg = train._resolve(
+        train.parse_args(["--dataset", "sample", "--model", "ms_attn_net", "--task", "regression"])
+    )["args"]
+    assert res_ms_reg.reg_loss == "huber"
+    assert res_ms_reg.rank_loss_weight == 0.25
+    assert res_ms_reg.aux_ordinal_weight == 0.15
+
+    res_ms_ord = train._resolve(
+        train.parse_args(["--dataset", "sample", "--model", "ms_attn_net", "--task", "ordinal"])
+    )["args"]
+    assert res_ms_ord.drps_weight == 0.3
+
+    fusion = GatedFeatureFusion(32, 26)
+    assert torch.allclose(fusion.gate.bias, torch.full_like(fusion.gate.bias, -2.0))
+
+    head = OrderedLogitHead(16, num_classes=5)
+    assert abs(float(head.get_cutpoints().mean().item())) < 1e-3
+
+
+def test_get_tokenizer_protobuf_mismatch_fast_fail(monkeypatch):
+    import transformers
+    from models.transformer_model import get_tokenizer
+
+    calls = []
+
+    def fake_from_pretrained(name, local_files_only=False, force_download=False, use_fast=True, **kwargs):
+        calls.append((name, local_files_only, force_download, use_fast))
+        raise ValueError("Error parsing line b'\\x0e' in /tmp/spm.model")
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", staticmethod(fake_from_pretrained))
+    with pytest.raises(RuntimeError, match="protobuf>=7.36.1"):
+        get_tokenizer("microsoft/deberta-v3-base")
+    assert all(not c[2] for c in calls)
+
+
+def test_dynamic_transformer_collate_trims_padding():
+    batch = [
+        {
+            "input_ids": torch.tensor([1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "attention_mask": torch.tensor([1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "labels": torch.tensor(1),
+            "features": torch.ones(26),
+            "aux_labels": torch.tensor(1),
+        },
+        {
+            "input_ids": torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "attention_mask": torch.tensor([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "labels": torch.tensor(2),
+            "features": torch.zeros(26),
+            "aux_labels": torch.tensor(2),
+        },
+    ]
+    out = train._collate_transformer(batch)
+    assert out["input_ids"].shape == (2, 16)
+    assert out["attention_mask"].shape == (2, 16)
+    assert int(out["attention_mask"].sum().item()) == 15
+    assert out["features"].shape == (2, 26)
+    assert out["aux_labels"].tolist() == [1, 2]
+
+    full_batch = [
+        {
+            "input_ids": torch.ones(20, dtype=torch.long),
+            "attention_mask": torch.ones(20, dtype=torch.long),
+            "labels": torch.tensor(0),
+        }
+    ]
+    out_full = train._collate_transformer(full_batch)
+    assert out_full["input_ids"].shape == (1, 20)
+
+
+def test_resume_discards_corrupted_nan_checkpoint(tmp_path, capsys):
+    out = tmp_path / "nan_local"
+    backup = tmp_path / "nan_backup"
+    args = [
+        "--dataset", "sample", "--model", "ms_attn_net", "--task", "regression",
+        "--epochs", "1", "--batch_size", "8", "--embed_dim", "24", "--hidden_dim", "16",
+        "--out_dir", str(out), "--backup_dir", str(backup),
+    ]
+    _run_train(args)
+    for target in (out, backup):
+        ckpt_file = target / "checkpoint.pt"
+        ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+        first_key = next(k for k, v in ckpt["model_state"].items() if torch.is_tensor(v) and v.is_floating_point())
+        ckpt["model_state"][first_key] = torch.full_like(ckpt["model_state"][first_key], float("nan"))
+        torch.save(ckpt, ckpt_file)
+        for fname in ["_SUCCESS.json", "metrics.json", "predictions_test.csv", "model_card.json"]:
+            p = target / fname
+            if p.exists():
+                p.unlink()
+    capsys.readouterr()
+    _run_train(args + ["--resume"])
+    printed = capsys.readouterr().out
+    assert "non-finite" in printed
+    assert is_run_complete(out) and is_run_complete(backup)
+    metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
+    assert np.isfinite(metrics["test_metrics"]["rmse"])
+
+
+def test_nan_loss_aborts_fast_without_corrupt_checkpoint(tmp_path, monkeypatch):
+    out = tmp_path / "nan_abort"
+    monkeypatch.setattr(train, "_calc_loss", lambda *a, **kw: torch.tensor(float("nan"), requires_grad=True))
+    with pytest.raises(RuntimeError, match="consecutive non-finite"):
+        train.main([
+            "--dataset", "sample", "--model", "ms_attn_net", "--task", "regression",
+            "--epochs", "1", "--batch_size", "2", "--embed_dim", "16", "--hidden_dim", "16",
+            "--save_every_steps", "1", "--out_dir", str(out),
+        ])
+    assert not (out / "checkpoint.pt").exists()
+
+
+def test_l4_auto_batch_size_and_lr_scaling(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    # Simulate NVIDIA L4 (23.7 GB)
+    monkeypatch.setattr(train, "_gpu_total_vram_gb", lambda: 23.7)
+    res_l4 = train._resolve(
+        train.parse_args(["--dataset", "racepp", "--model", "qdp_transformer", "--task", "ordinal"])
+    )["args"]
+    assert res_l4.encoder_name == "roberta-base"
+    assert res_l4.batch_size == 32
+    assert res_l4.grad_accum_steps == 1
+    assert res_l4.grad_checkpointing is False
+    assert res_l4.lr == 3e-5
+
+    # Simulate Tesla T4 (15.6 GB)
+    monkeypatch.setattr(train, "_gpu_total_vram_gb", lambda: 15.6)
+    res_t4 = train._resolve(
+        train.parse_args(["--dataset", "racepp", "--model", "qdp_transformer", "--task", "ordinal"])
+    )["args"]
+    assert res_t4.encoder_name == "roberta-base"
+    assert res_t4.batch_size == 16
+    assert res_t4.grad_accum_steps == 2
+    assert res_t4.grad_checkpointing is True
+    assert res_t4.lr == 3e-5
+
+
+def test_length_bucketed_order_is_valid_permutation():
+    rng = np.random.RandomState(0)
+    lengths = rng.randint(16, 321, size=120)
+    bs = 16
+    order = train._make_length_bucketed_order(lengths, batch_size=bs, mega_mult=10)
+    assert len(order) == 120
+    assert set(order) == set(range(120))
+
+    def _padded_tokens(idx_list):
+        total = 0
+        for s in range(0, len(idx_list), bs):
+            chunk = idx_list[s : s + bs]
+            max_l = int(lengths[chunk].max())
+            total += len(chunk) * (((max_l + 7) // 8) * 8)
+        return total
+
+    rand_order = rng.permutation(120).tolist()
+    assert _padded_tokens(order) < _padded_tokens(rand_order)
+
+
+def test_run_experiments_encoder_change_triggers_rerun(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import run_experiments
+
+    d = tmp_path / "old_run"
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({"encoder_name": "microsoft/deberta-v3-base"}), encoding="utf-8")
+    assert run_experiments._completed_encoder_matches(d, "roberta-base") is False
+    assert run_experiments._completed_encoder_matches(d, "microsoft/deberta-v3-base") is True
+    assert run_experiments._completed_encoder_matches(d, None) is True
+
+
+def test_build_results_separates_ablations_and_fast_qwk(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import build_results
+    from utils import compute_classification_metrics
+
+    assert build_results._resolve_model_variant("ms_attn_net", "racepp_ms_attn_net_ordinal_qoc_seed42", {}) == ("ms_attn_net", False)
+    assert build_results._resolve_model_variant("ms_attn_net", "racepp_ms_attn_net_ordinal_qoc_nopsych_seed42", {}) == ("ms_attn_net_nopsych", True)
+    assert build_results._resolve_model_variant("ms_attn_net", "dtqdc_ms_attn_net_regression_qo_nomtl_seed42", {}) == ("ms_attn_net_nomtl", True)
+    assert build_results._resolve_model_variant(
+        "qdp_transformer", "dtqdc_qdp_transformer_ordinal_qo_seed42", {"model_kwargs": {"use_psych_features": False}}
+    ) == ("qdp_transformer_nopsych", True)
+
+    # Verify vectorized objective helper matches sklearn metrics on 3-class and 5-class (with zero-count classes).
+    for K, yt, yp in [
+        (3, np.array([0, 0, 1, 1, 2, 2]), np.array([0, 1, 1, 1, 2, 0])),
+        (5, np.array([0, 0, 1, 2, 2, 4]), np.array([0, 1, 1, 2, 4, 4])),
+        (3, np.array([1, 1, 1]), np.array([1, 1, 1])),
+    ]:
+        fast_f1, fast_qwk, fast_mae = build_results._fast_ord_objective_metrics(yt, yp, K)
+        ref = compute_classification_metrics(yt, yp, K)
+        assert abs(fast_f1 - ref["macro_f1"]) < 1e-12
+        assert abs(fast_qwk - ref["qwk"]) < 1e-12
+        assert abs(fast_mae - ref["ordinal_mae"]) < 1e-12
+
+    runs_root = tmp_path / "runs"
+    specs = [
+        ("racepp_ms_attn_net_ordinal_qoc_seed42", "ms_attn_net", 42, [0.8, 0.2], [0.9, 0.1], 0.74, {}),
+        ("racepp_ms_attn_net_ordinal_qoc_seed43", "ms_attn_net", 43, [0.75, 0.25], [0.85, 0.15], 0.76, {}),
+        ("racepp_ms_attn_net_ordinal_qoc_nopsych_seed42", "ms_attn_net", 42, [0.6, 0.4], [0.7, 0.3], 0.60, {"use_psych_features": False}),
+        ("racepp_bilstm_attn_ordinal_qoc_seed42", "bilstm_attn", 42, [0.7, 0.3], [0.8, 0.2], 0.70, {}),
+    ]
+    for name, base_model, seed, v_b0, t_b0, acc, mkw in specs:
+        rdir = runs_root / name
+        rdir.mkdir(parents=True)
+        cfg = {"num_classes": 3, "class_score_centers": [0.0, 0.5, 1.0], "model_kwargs": mkw}
+        (rdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (rdir / "model_card.json").write_text(json.dumps({"model": base_model}), encoding="utf-8")
+        (rdir / "metrics.json").write_text(
+            json.dumps({
+                "dataset": "racepp", "task": "ordinal", "model": base_model,
+                "input_mode": "qoc", "seed": seed, "test_metrics": {"accuracy": acc},
+            }),
+            encoding="utf-8",
+        )
+        for fname, b0 in [("predictions_val.csv", v_b0), ("predictions_test.csv", t_b0)]:
+            pd.DataFrame({
+                "id": ["a", "b"], "y_true_label": [0.5, 0.0], "y_true_class": [1, 0],
+                "y_pred_class": [1, 0], "y_pred_name": ["m", "e"],
+                "boundary_0": b0, "boundary_1": [0.1, 0.05],
+                "prob_0": [1.0 - b0[0], 1.0 - b0[1]], "prob_1": [b0[0] - 0.1, b0[1] - 0.05], "prob_2": [0.1, 0.05],
+            }).to_csv(rdir / fname, index=False)
+        (rdir / "_SUCCESS.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+
+    runs = build_results.load_runs(runs_root)
+    assert len(runs) == 4
+    _, df_mean = build_results.aggregate(runs)
+    assert set(df_mean["model"]) == {"bilstm_attn", "ms_attn_net", "ms_attn_net_nopsych"}
+    ms_row = df_mean[df_mean["model"] == "ms_attn_net"].iloc[0]
+    assert int(ms_row["n_seeds"]) == 2
+    assert abs(float(ms_row["accuracy_mean"]) - 0.75) < 1e-12
+    ab_row = df_mean[df_mean["model"] == "ms_attn_net_nopsych"].iloc[0]
+    assert int(ab_row["n_seeds"]) == 1
+    assert abs(float(ab_row["accuracy_mean"]) - 0.60) < 1e-12
+
+    pred_cache = {}
+    df_ens = build_results.compute_ensembles(runs, tmp_path, pred_cache=pred_cache)
+    assert df_ens is not None and len(df_ens) == 1
+    assert df_ens.iloc[0]["model"] == "ms_attn_net+ensemble"
+    assert int(df_ens.iloc[0]["n_seeds"]) == 2
+
+    df_cross = build_results.compute_cross_model_ensembles(runs, tmp_path, pred_cache=pred_cache)
+    assert df_cross is not None and len(df_cross) == 1
+    assert int(df_cross.iloc[0]["n_models"]) == 2
+    assert "nopsych" not in str(df_cross.iloc[0]["weights"])
+
+
+def test_pack_outputs_cleans_stale_tmp(tmp_path):
+    import zipfile
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import pack_outputs
+
+    runs_root = tmp_path / "runs"
+    run_dir = runs_root / "sample_mean_regression_qo_seed42"
+    run_dir.mkdir(parents=True)
+    (run_dir / "metrics.json").write_text(json.dumps({"dataset": "sample", "model": "mean"}), encoding="utf-8")
+    (run_dir / "config.json").write_text(json.dumps({}), encoding="utf-8")
+    (run_dir / "model_card.json").write_text(json.dumps({"model": "mean"}), encoding="utf-8")
+    (run_dir / "predictions_test.csv").write_text("id,y_true_label,y_true_class,y_pred_class,y_pred_score\n", encoding="utf-8")
+    (run_dir / "_SUCCESS.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+
+    results_dir = tmp_path / "results"
+    results_dir.mkdir()
+    (results_dir / "summary_table.md").write_text("# ok\n", encoding="utf-8")
+    out_zip = results_dir / "out.zip"
+    stale_tmp = results_dir / ".out.zip.99999.tmp"
+    stale_tmp.write_bytes(b"stale")
+
+    rc = pack_outputs.main([
+        "--runs_dir", str(runs_root),
+        "--results_dir", str(results_dir),
+        "--out_zip", str(out_zip),
+    ])
+    assert rc == 0
+    assert out_zip.exists()
+    assert not stale_tmp.exists()
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+    assert "results/RUN_OUTPUTS_MANIFEST.json" in names
+    assert "results/summary_table.md" in names
+    assert "results/runs/sample_mean_regression_qo_seed42/metrics.json" in names
+
+
+def test_run_colab_skips_finalize_on_interrupt(tmp_path, monkeypatch, capsys):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import run_colab
+
+    calls = []
+
+    def fake_streaming(cmd, log_path, env):
+        calls.append(list(cmd))
+        if any("run_experiments.py" in part for part in cmd):
+            return 130
+        return 0
+
+    monkeypatch.setattr(run_colab, "_run_streaming", fake_streaming)
+    rc = run_colab.main([
+        "--drive_root", str(tmp_path / "drive"),
+        "--output_root", str(tmp_path / "local_runs"),
+        "--stage", "core",
+        "--skip_data_sync",
+        "--finalize",
+    ])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "exit=130" in out
+    assert not any("build_results.py" in part for cmd in calls for part in cmd)
+    assert not any("pack_outputs.py" in part for cmd in calls for part in cmd)

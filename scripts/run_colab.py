@@ -130,12 +130,41 @@ def _run_streaming(cmd: List[str], log_path: Path, env: dict) -> int:
             text=True, encoding="utf-8", errors="replace", bufsize=1, env=env,
         )
         assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            logf.write(line)
-            logf.flush()
-        rc = proc.wait()
+        try:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                logf.write(line)
+                logf.flush()
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            try:
+                msg = "\n[run_colab] 收到中断信号，等待子进程保存断点并安全退出 (最多 30s) ...\n"
+                sys.stdout.write(msg)
+                sys.stdout.flush()
+                logf.write(msg)
+                logf.flush()
+                try:
+                    rc = proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        rc = proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        rc = 130
+                if rc == 0:
+                    rc = 130
+            except KeyboardInterrupt:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                rc = 130
         logf.write(f"[exit] {rc}\n\n")
         logf.flush()
     return rc
@@ -172,6 +201,13 @@ def build_stage_command(args: argparse.Namespace, stage: str, backup_runs: Path)
     return cmd
 
 
+def get_hf_cache_dir() -> Path:
+    """Keep Hugging Face cache on local ext4 SSD (never on Drive FUSE, which breaks safetensors mmap/symlinks)."""
+    if Path("/content").exists():
+        return Path("/content/.hf_cache")
+    return ROOT / ".cache" / "huggingface"
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     drive_root = Path(args.drive_root)
@@ -193,15 +229,15 @@ def main(argv=None) -> int:
     backup_runs = drive_root / "outputs" / "runs"
     drive_logs = drive_root / "outputs" / "logs"
     drive_results = drive_root / "outputs" / "results"
-    drive_hf_cache = drive_root / "cache" / "huggingface"
+    local_hf_cache = get_hf_cache_dir()
 
     if not args.dry_run:
-        for d in (drive_root, backup_runs, drive_logs, drive_results, drive_hf_cache):
+        for d in (drive_root, backup_runs, drive_logs, drive_results, local_hf_cache):
             d.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
-    env["HF_HOME"] = str(drive_hf_cache)
-    env["HF_HUB_CACHE"] = str(drive_hf_cache / "hub")
+    env["HF_HOME"] = str(local_hf_cache)
+    env["HF_HUB_CACHE"] = str(local_hf_cache / "hub")
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
     env["TOKENIZERS_PARALLELISM"] = "false"
     if args.hf_endpoint:
@@ -214,16 +250,29 @@ def main(argv=None) -> int:
     print(f"[run_colab] drive_root   : {drive_root}")
     print(f"[run_colab] output_root  : {args.output_root} (local fast SSD)")
     print(f"[run_colab] backup_root  : {backup_runs} (persistent Drive)")
-    print(f"[run_colab] hf_cache     : {drive_hf_cache}")
+    print(f"[run_colab] hf_cache     : {local_hf_cache} (local SSD)")
     print(f"[run_colab] save_every   : {args.save_every_minutes} min | amp_dtype={args.amp_dtype}")
     print("=" * 68)
 
     try:
         import torch
         if torch.cuda.is_available():
-            bf16 = getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+            major = 0
+            try:
+                major, _ = torch.cuda.get_device_capability(0)
+            except Exception:
+                pass
+            try:
+                bf16_raw = bool(torch.cuda.is_bf16_supported(including_emulation=False))
+            except TypeError:
+                bf16_raw = bool(torch.cuda.is_bf16_supported())
+            bf16 = bool(major >= 8 and bf16_raw)
+            tf32 = bool(major >= 8)
             free_b, total_b = torch.cuda.mem_get_info()
-            print(f"[gpu] {torch.cuda.get_device_name(0)} | VRAM {total_b / 1e9:.1f} GB (free {free_b / 1e9:.1f} GB) | BF16={bf16}")
+            print(
+                f"[gpu] {torch.cuda.get_device_name(0)} | VRAM {total_b / 1e9:.1f} GB "
+                f"(free {free_b / 1e9:.1f} GB) | BF16(native)={bf16} | TF32={tf32}"
+            )
         else:
             print("[warn] CUDA is not available! In Colab go to Runtime -> Change runtime type -> GPU.")
     except Exception as e:
@@ -257,7 +306,10 @@ def main(argv=None) -> int:
             [sys.executable, "-u", str(SCRIPTS / "train_status.py"), "--runs_dir", str(backup_runs)],
             log_path, env,
         )
-        if args.finalize:
+        interrupted = any(rc == 130 for _, rc in failed_stages)
+        if interrupted:
+            print("\n[run_colab] 检测到手动中断 (exit=130)，跳过自动汇总与打包；重跑本阶段即可自动续训。")
+        elif args.finalize:
             print("\n[run_colab] Aggregating results & packing Drive bundle ...")
             rc_agg = _run_streaming(
                 [
