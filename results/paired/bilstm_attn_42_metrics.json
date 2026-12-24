@@ -1,0 +1,71 @@
+{
+  "dataset": "qdiff",
+  "dataset_display_name": "QDIFF Science QA（英文科学问答）",
+  "language": "en",
+  "model": "bilstm_attn",
+  "task": "classification",
+  "input_mode": "q",
+  "seed": 42,
+  "num_classes": 3,
+  "class_names": [
+    "easy",
+    "medium",
+    "hard"
+  ],
+  "class_names_zh": [
+    "简单",
+    "中等",
+    "困难"
+  ],
+  "created_at": "2026-12-23 16:25:22",
+  "environment": {},
+  "params": 1079300,
+  "best_epoch": 5,
+  "best_val_metric": 0.6774436592985286,
+  "monitor": "macro_f1",
+  "higher_is_better": true,
+  "train_time_sec": 25.835758447647095,
+  "epochs_ran": 10,
+  "test_loss": 0.8663140500498097,
+  "split_sizes": {
+    "train": 2768,
+    "val": 308,
+    "test": 342
+  },
+  "test_metrics_unseen": {
+    "accuracy": 0.5886524822695035,
+    "macro_f1": 0.519621093458641,
+    "weighted_f1": 0.5875264271284134,
+    "qwk": 0.3709121015592659,
+    "balanced_accuracy": 0.5227449834404831,
+    "ordinal_mae": 0.5035460992907801,
+    "score_mae": 0.25028946725831014,
+    "score_rmse": 0.3358109911170377
+  },
+  "unseen_test_count": 141,
+  "total_test_count": 342,
+  "checkpoint_saved": true,
+  "checkpoint_removed_after_completion": false,
+  "test_metrics": {
+    "accuracy": 0.6461988304093568,
+    "macro_f1": 0.6274112088628218,
+    "weighted_f1": 0.643240483499397,
+    "qwk": 0.5251240737431089,
+    "balanced_accuracy": 0.6276534591509216,
+    "ordinal_mae": 0.4327485380116959,
+    "score_mae": 0.23524381648314954,
+    "score_rmse": 0.3267375939397967
+  },
+  "val_metrics": {
+    "accuracy": 0.6915584415584416,
+    "macro_f1": 0.6774436592985286,
+    "weighted_f1": 0.6905427945483994,
+    "qwk": 0.5988957858947566,
+    "balanced_accuracy": 0.6783039923039923,
+    "ordinal_mae": 0.38636363636363635,
+    "score_mae": 0.21492628287713636,
+    "score_rmse": 0.30983626324526925
+  },
+  "artifact": "best_model.pt",
+  "loadable_in_app": true
+}

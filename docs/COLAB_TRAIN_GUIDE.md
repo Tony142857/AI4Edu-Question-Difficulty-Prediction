@@ -120,8 +120,8 @@ python scripts/train_status.py --runs_dir /content/drive/MyDrive/QDP_AI_For_Edu/
 - `qdp_colab_outputs.zip`（全部已完成 run 的轻量指标/预测/非大型权重 + 汇总表压缩包）
 - 汇总与打包已启用**分步实时进度输出**、预测 CSV 内存缓存与消融变体自动拆行（`ms_attn_net_nopsych` / `ms_attn_net_nomtl` 不再混入主模型均值与跨架构 Stacking）；`pack_outputs.py` 会先在 Colab 本地高速盘 `/tmp` 暂存打包，再一次性原子拷贝到 Drive 并自动清理残留 `.tmp`。
 
-**回到本地 Windows 项目目录（`D:/desktop/item`）后**：
-1. 从 Google Drive 下载 `qdp_colab_outputs.zip` 到项目根目录（或放到 `results/qdp_colab_outputs.zip`），解压覆盖到 `D:/desktop/item/`（压缩包内部路径已按 `results/...` 组织好）。
+**回到本地 Windows 项目目录（`项目根目录`）后**：
+1. 从 Google Drive 下载 `qdp_colab_outputs.zip` 到项目根目录（或放到 `results/qdp_colab_outputs.zip`），解压覆盖到 `项目根目录/`（压缩包内部路径已按 `results/...` 组织好）。
 2. （可选）如果需要把大型 `qdp_transformer` / `transformer` 的 `best_model.pt` 也拉回本地用于 Web 单题注意力演示，可单独下载对应 run 目录到 `results/runs/`（`MS-AttnNet` 与 `Bi-LSTM+Attention` 权重较小，默认已打入 `qdp_colab_outputs.zip`）。
 3. 在本地使用项目虚拟环境更新 `README.md` 与启动 Streamlit：
    ```powershell

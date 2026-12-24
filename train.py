@@ -86,6 +86,7 @@ TASK_LABELS_ZH = {
 # ---------------------------------------------------------------------------
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train/evaluate question difficulty models.")
+    parser.add_argument("--file_path", type=str, help="Unified split CSV overriding the default files")
     parser.add_argument("--dataset", required=True, choices=["dtqdc", "racepp", "qdiff", "sample"])
     parser.add_argument("--model", required=True, choices=ALL_MODELS)
     parser.add_argument("--task", choices=["regression", "classification", "ordinal"], default=None)
@@ -251,7 +252,7 @@ def _resolve(args: argparse.Namespace) -> dict:
     if args.model == "tfidf_logreg" and task == "regression":
         raise SystemExit("tfidf_logreg only supports classification/ordinal; use tfidf_ridge for regression.")
 
-    meta, splits = load_dataset_bundle(args.dataset)
+    meta, splits = load_dataset_bundle(args.dataset, file_path=args.file_path)
     num_classes = int(meta["num_classes"])
 
     is_transformer = args.model in ("transformer", "qdp_transformer")

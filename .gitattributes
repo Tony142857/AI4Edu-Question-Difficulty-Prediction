@@ -41,3 +41,4 @@
 
 # Git hooks (POSIX shell) -> LF
 .githooks/* text eol=lf
+*.css     text eol=lf

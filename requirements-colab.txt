@@ -1,8 +1,8 @@
 # Google Colab dependencies (intentionally omits torch/torchvision/torchaudio
 # so Colab's preinstalled CUDA-enabled PyTorch is preserved without conflicts).
-transformers>=4.44.0
+transformers==4.57.3
 sentencepiece>=0.1.99
-protobuf>=7.36.1
+protobuf>=5,<7
 accelerate>=0.30.0
 safetensors>=0.4.0
 pyarrow>=14.0.0

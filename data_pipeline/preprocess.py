@@ -538,9 +538,25 @@ def load_dataset_bundle(
     name: str,
     processed_dir: Optional[Path] = None,
     auto_prepare: bool = True,
+    file_path: Optional[Path] = None,
 ) -> tuple:
     """Load ``meta.json`` and the three unified splits for training/inference."""
     cfg = get_dataset_config(name)
+    if file_path is not None:
+        # A user-supplied CSV must use the selected dataset's label semantics.
+        df = pd.read_csv(file_path, dtype={"id": str}, keep_default_na=False)
+        missing = set(UNIFIED_COLUMNS) - set(df.columns)
+        if missing:
+            raise ValueError(f"Missing columns: {sorted(missing)}")
+        if (df.id.duplicated().any() or df.id.str.strip().eq("").any()
+                or df.question.astype(str).str.strip().eq("").any()
+                or set(df.split) != set(SPLITS)):
+            raise ValueError("Require unique IDs, nonempty questions and train/val/test splits")
+        df["label"] = pd.to_numeric(df.label)
+        if not df.label.between(0, 1).all() or not df.class_label.isin(range(cfg["num_classes"])).all():
+            raise ValueError("Invalid label or class_label for dataset")
+        frames = {s: df[df.split == s].copy().reset_index(drop=True) for s in SPLITS}
+        return _compute_meta(name, frames, cfg), frames
     proc_root = Path(processed_dir) if processed_dir else PROCESSED_DIR
     out_dir = proc_root / name
     meta_path = out_dir / "meta.json"

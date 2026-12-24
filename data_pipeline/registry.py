@@ -124,7 +124,7 @@ DATASETS = {
             "Auxiliary Task Guided Interactive Attention Model for Question Difficulty Prediction. AIED 2022."
         ),
         "description": (
-            "AIED 2022 QDIFF 仓库公开的科学问答子集（QA-data），共 3,142 条："
+            "AIED 2022 QDIFF 仓库公开的科学问答子集（QA-data），共 3,418 条："
             "train 2,768 / val 308 / test 342，标签来自 DifficultyFromAnswerer（easy/medium/hard）。"
             "注：论文中的 45,766 条 QC-Science 并未在该仓库完整公开。"
         ),

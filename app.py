@@ -8,6 +8,8 @@ Run locally:
 from __future__ import annotations
 
 import html
+import interface as ui
+import paper
 import io
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -29,7 +31,7 @@ MODEL_ZH = {
     "tfidf_logreg": "TF-IDF + LogisticRegression",
     "bilstm": "Bi-LSTM",
     "bilstm_attn": "Bi-LSTM + Attention",
-    "ms_attn_net": "MS-AttnNet（多尺度CNN+BiLSTM+心理测量融合）",
+    "ms_attn_net": "MS-AttnNet",
     "ms_attn_net_nopsych": "MS-AttnNet（消融：无心理测量特征）",
     "ms_attn_net_nomtl": "MS-AttnNet（消融：无多任务排序损失）",
     "transformer": "Transformer 微调",
@@ -37,7 +39,7 @@ MODEL_ZH = {
     "qdp_transformer_nopsych": "QDP-Transformer（消融：无心理测量特征）",
     "qdp_transformer_nomtl": "QDP-Transformer（消融：无多任务排序损失）",
 }
-TASK_ZH = {"regression": "回归 0–1", "classification": "分类", "ordinal": "有序分类（CORAL）"}
+TASK_ZH = {"regression": "回归 0–1", "classification": "分类", "ordinal": "有序分类"}
 INPUT_MODE_ZH = {
     "q": "仅题干",
     "qo": "题干 + 选项",
@@ -82,7 +84,9 @@ def _card_label(card: dict) -> str:
     task = TASK_ZH.get(card.get("task", ""), card.get("task", "?"))
     mode = card.get("input_mode", "?")
     seed = card.get("seed", "?")
-    return f"[{ds}] {model} · {task} · {mode} · seed{seed}"
+    if model == "Bi-LSTM + Attention":
+        return f"{ds.upper()} · {task}"
+    return f"{ds.upper()} · {model} · {task} · {mode} · {seed}"
 
 
 def _primary_metric_text(card: dict) -> str:
@@ -122,41 +126,35 @@ def _highlight_tokens(attention: List[dict]) -> str:
     for item in attention:
         tok = item["token"]
         w = float(item["weight"])
-        display = "｜" if tok == "[sep]" else tok
-        alpha = 0.06 + 0.70 * (w / max_w)
-        color = "white" if alpha > 0.48 else "#1a1a1a"
+        if tok == "[sep]":
+            parts.append("<br>")
+            continue
+        display = tok
+        alpha = 0.03 + 0.89 * (w / max_w) ** 1.45
+        color = "#23261e"
         parts.append(
-            f'<span style="background: rgba(255,90,40,{alpha:.3f}); color:{color}; '
-            f'padding: 2px 4px; margin: 1px; border-radius: 4px; display:inline-block; '
-            f'font-size: 14px;" title="weight={w:.4f}">{html.escape(display)}</span>'
+            f'<span style="background: rgba(239,190,91,{alpha:.3f}); color:{color}; '
+            f'padding: 3px 1px; margin: 0; border-radius: 1px; '
+            f'font-size: 15px;" title="权重 {w:.4f}">{html.escape(display)}</span>'
         )
+        if display.isascii():
+            parts.append(" ")
     return "".join(parts)
 
 
 def _show_prediction_result(res: dict, predictor: Predictor, card: dict) -> None:
     task = res["task"]
     names_zh = card.get("class_names_zh") or predictor.class_names_zh
-    cols = st.columns(3)
-    cols[0].metric("难度分（0–1）", f"{res['score']:.3f}")
-    level_idx = int(res["level"])
-    label_zh = names_zh[level_idx] if 0 <= level_idx < len(names_zh) else res["level_name_zh"]
-    label_en = res["level_name"]
-    cols[1].metric("预测等级", f"{label_zh} ({label_en})")
-    if res.get("confidence") is not None:
-        cols[2].metric("置信度", f"{res['confidence']:.3f}")
-    else:
-        cols[2].metric("任务类型", TASK_ZH.get(task, task))
-    st.progress(float(min(1.0, max(0.0, res["score"]))))
-
-    if task == "classification" and res.get("probs"):
-        dfp = pd.DataFrame({"等级": names_zh[: len(res["probs"])], "概率": res["probs"]}).set_index("等级")
-        st.caption("各类别预测概率")
-        st.bar_chart(dfp, height=220)
-    elif task == "ordinal":
-        if res.get("probs"):
-            dfp = pd.DataFrame({"等级": names_zh[: len(res["probs"])], "近似概率": res["probs"]}).set_index("等级")
-            st.caption("CORAL 近似类别概率（由累计边界概率差分并归一化得到）")
-            st.bar_chart(dfp, height=220)
+    score = float(res["score"])
+    level = html.escape(str(res["level_name_zh"]))
+    name = "预计错误率" if task == "regression" else "归一化难度"
+    number = f"{score:.1%}" if task == "regression" else f"{score:.3f}"
+    ui.gauge(score, name, number, str(res["level_name_zh"]))
+    if task != "regression":
+        st.caption("分数表示等级的归一化期望值，不能解读为答错概率。")
+    if task in ("classification", "ordinal") and res.get("probs"):
+        st.markdown("**等级概率**" if task == "classification" else "**等级概率估计**")
+        ui.probabilities(names_zh, res["probs"])
         if res.get("boundary_probs"):
             bdf = pd.DataFrame(
                 {
@@ -167,14 +165,14 @@ def _show_prediction_result(res: dict, predictor: Predictor, card: dict) -> None
             with st.expander("查看有序边界概率"):
                 st.dataframe(bdf, width="stretch")
     elif task == "regression":
-        st.caption("回归模型直接输出 0–1 难度分；等级由训练集学到的分箱中心/阈值映射得到。")
+        st.caption("等级按训练集的错误率阈值划分。")
 
     if res.get("attention"):
         att = res["attention"]
         attn_title = MODEL_ZH.get(predictor.model_name, predictor.model_name)
-        st.subheader(f"注意力可视化（{attn_title}）")
+        st.markdown("**词元注意力**　<small style='color:#715a32'>标记越深，权重越高</small>", unsafe_allow_html=True)
         st.markdown(
-            "<div style='line-height:2.0'>" + _highlight_tokens(att) + "</div>",
+            "<div class='words'>" + _highlight_tokens(att) + "</div>",
             unsafe_allow_html=True,
         )
         top = sorted(att, key=lambda x: -x["weight"])[:15]
@@ -184,15 +182,15 @@ def _show_prediction_result(res: dict, predictor: Predictor, card: dict) -> None
                 "权重": [x["weight"] for x in top],
             }
         )
-        st.caption("Top-15 高权重词元")
-        st.bar_chart(tdf.set_index("词元"), height=240)
-        st.caption("注意力权重反映模型在本次预测中更关注的词元，不等同于因果解释。")
+        with st.expander("高权重词元"):
+            st.dataframe(tdf, hide_index=True, width="stretch")
+        st.caption("悬停查看权重。高权重并不代表该词导致题目变难。")
     elif predictor.model_name == "transformer":
         st.caption("基础 Transformer 模型暂不展示 token 注意力；可选择 QDP-Transformer 或 Bi-LSTM+Attention。")
 
     if res.get("psych_features"):
         pf = res["psych_features"]
-        with st.expander("查看题目多维语言学与心理测量复杂度特征"):
+        with st.expander("语言与教育特征"):
             c_cols = st.columns(4)
             c_cols[0].metric("词汇丰富度 (TTR)", f"{pf.get('q_ttr', 0.0):.3f}")
             c_cols[1].metric("字符信息熵", f"{pf.get('q_char_entropy', 0.0):.2f}")
@@ -227,8 +225,7 @@ def _model_selector(cards: List[dict]) -> Optional[dict]:
 # Pages
 # ---------------------------------------------------------------------------
 def page_single(cards: List[dict], selected: Optional[dict]) -> None:
-    st.title("🔍 单题难度预测")
-    st.caption("输入题目文本（以及模型需要的选项/上下文），预测 0–1 难度分与难度等级。")
+    ui.heading("单题预测", "")
     if selected is None:
         st.info(
             "当前没有可用的神经网络模型权重。\n\n"
@@ -239,56 +236,72 @@ def page_single(cards: List[dict], selected: Optional[dict]) -> None:
         )
         return
     card = selected
-    meta = DATASETS.get(card["dataset"], {})
-    st.markdown(
-        f"**当前模型**：{_card_label(card)}  \n"
-        f"**数据集**：{card.get('dataset_display_name', card['dataset'])}  \n"
-        f"**测试集指标**：{_primary_metric_text(card)}  \n"
-        f"**输入模式**：`{card.get('input_mode')}`（{INPUT_MODE_ZH.get(card.get('input_mode'), '')}）"
-    )
     predictor = _get_predictor(card)
     if predictor is None:
         return
-
-    mode = card.get("input_mode", "q")
-    placeholder_q, placeholder_o, placeholder_c = DATASET_PLACEHOLDER.get(card["dataset"], ("请输入题目文本", "", ""))
-    with st.form("single_form"):
-        question = st.text_area("题目文本（必填）", height=110, placeholder=placeholder_q)
-        options_text = ""
-        context_text = ""
-        if "o" in mode:
-            options_text = st.text_area(
-                "选项（每行一个；可选，但训练时使用了选项，建议填写）",
-                height=110,
-                placeholder=placeholder_o or "选项 A\n选项 B\n选项 C\n选项 D",
-            )
-        if "c" in mode:
-            ctx_label = "文章/段落上下文" if card["dataset"] == "racepp" else (
-                "参考答案 / 辅助上下文" if card["dataset"] == "qdiff" else "上下文（可选）"
-            )
-            context_text = st.text_area(ctx_label, height=130, placeholder=placeholder_c)
-        submitted = st.form_submit_button("预测难度", type="primary")
-
-    if submitted:
+    mode = card["input_mode"]
+    example = DATASET_PLACEHOLDER.get(card["dataset"], ("", "", ""))
+    samples = {
+        "dtqdc": [("雨天在湿滑路面行驶时，应当如何控制车速？","降低车速，保持安全距离\n加速通过积水路段\n紧急制动\n频繁变更车道",""),
+                  ("驾驶机动车经过没有交通信号灯的人行横道，遇行人正在通行时应当怎么做？","鸣喇叭示意行人让行\n停车让行\n从行人前方绕过\n加速通过","")],
+        "qdiff": [("Why does ice float on liquid water?", "", ""),("Which part of a cell contains its genetic material?", "", "")],
+    }
+    examples = [example] + samples.get(card["dataset"], [])
+    key = "sample_" + str(card["_artifact_path"])
+    idx = st.session_state.get(key, 0)
+    example = examples[idx]
+    left, right = st.columns([1, 1.04], gap="medium")
+    with left:
+        with st.container(border=True, key="editor"):
+            top, switch = st.columns([1.3, 1], vertical_alignment="center")
+            top.subheader("试题内容")
+            if len(examples)>1 and switch.button("换个示例", icon=":material/autorenew:", width="stretch"):
+                st.session_state[key] = (idx + 1) % len(examples)
+                st.rerun()
+            with st.form("single_" + str(card["_artifact_path"]) + str(idx), border=False):
+                question = st.text_area("题干", value=example[0], height=110)
+                options = st.text_area("选项　每行一个", value=example[1], height=155) if "o" in mode else ""
+                context = st.text_area("上下文或参考答案", value=example[2],height=140) if "c" in mode else ""
+                submitted = st.form_submit_button("预测难度", type="primary", width="stretch")
+        m = card.get("test_metrics") or {}
+        keys = [("RMSE","rmse"),("MAE","mae"),("Pearson","pearson")] if card["task"]=="regression" else [("准确率","accuracy"),("Macro-F1","macro_f1"),("QWK","qwk")]
+        if all(m.get(k) is not None for _,k in keys):
+            st.caption("测试集指标")
+            ui.metrics([(label,f"{m[k]:.4f}") for label,k in keys])
+    with right, st.container(key="result"):
+        st.subheader("难度评估")
         if not question.strip():
-            st.warning("请填写题目文本。")
+            st.warning("请填写题干。")
             return
-        text = build_input_text(question, options_text, context_text, mode)
-        with st.spinner("正在推理..."):
-            try:
-                results = predictor.predict_components([question], [options_text], [context_text])
-            except Exception as e:
-                st.error(f"推理失败：{e}")
-                return
-        res = results[0]
-        _show_prediction_result(res, predictor, card)
-        with st.expander("查看模型实际输入文本"):
-            st.code(text, language=None)
+        if "o" in mode and not options.strip():
+            st.warning("训练时包含选项，缺少选项可能影响预测。")
+        try:
+            result = predictor.predict_components([question], [options], [context])[0]
+        except Exception as err:
+            st.error(f"推理失败 {err}")
+            return
+        # Keep only submitted scores, isolated by model and browser session.
+        history = st.session_state.setdefault("scores_" + str(card["_artifact_path"]), [])
+        if submitted:
+            history.append((question.strip()[:32], float(result["score"])))
+            del history[:-5]
+        _show_prediction_result(result, predictor, card)
+        if history:
+            with left:
+                with st.expander("最近预测 · 本次会话", expanded=True):
+                    for title, value in reversed(history):
+                        val = f"{value:.1%}" if card["task"] == "regression" else f"{value:.3f}"
+                        st.text(f"{val}　{title}")
+                        st.progress(min(1.0, max(0.0, value)))
+                    if st.button("清空记录"):
+                        history.clear()
+                        st.rerun()
+        with st.expander("本次预测的输入"):
+            st.code(build_input_text(question,options,context,mode), language=None)
 
 
 def page_batch(cards: List[dict], selected: Optional[dict]) -> None:
-    st.title("📄 批量难度预测")
-    st.caption("上传 CSV（列：question，可选 options / context），批量输出难度分与等级。")
+    ui.heading("批量预测", "上传同一领域的试题，批量评估难度并导出预测结果。")
     if selected is None:
         st.info("请先准备可用的模型权重（见“单题难度预测”页说明）。")
         return
@@ -296,7 +309,7 @@ def page_batch(cards: List[dict], selected: Optional[dict]) -> None:
     predictor = _get_predictor(card)
     if predictor is None:
         return
-    st.markdown(f"**当前模型**：{_card_label(card)}  \n**输入模式**：`{card.get('input_mode')}`")
+    ui.metrics([("当前数据集", card["dataset"].upper()), ("输入内容", INPUT_MODE_ZH.get(card["input_mode"], "题干")), ("单次上限", "5,000 题")])
 
     template = pd.DataFrame(
         [
@@ -304,6 +317,10 @@ def page_batch(cards: List[dict], selected: Optional[dict]) -> None:
             {"question": "What is the capital of France?", "options": "London\nParis\nBerlin\nRome", "context": ""},
         ]
     )
+    if card["dataset"]=="dtqdc":
+        template = pd.read_csv(ROOT / "docs/demo_batch.csv").fillna("")
+    elif card["dataset"]=="qdiff":
+        template = pd.DataFrame({"question":["Why does ice float on water?", "What is the function of a chloroplast?"]})
     st.download_button(
         "下载批量预测模板 CSV",
         data=template.to_csv(index=False).encode("utf-8-sig"),
@@ -332,6 +349,9 @@ def page_batch(cards: List[dict], selected: Optional[dict]) -> None:
         st.warning("当前模型的输入模式包含选项，但 CSV 未提供 `options` 列：将仅使用题干/上下文进行预测，效果可能下降。")
     if "c" in mode and "context" not in df.columns:
         st.warning("当前模型的输入模式包含上下文，但 CSV 未提供 `context` 列：将省略上下文进行预测，效果可能下降。")
+    if df.question.fillna("").astype(str).str.strip().eq("").any():
+        st.error("存在空白题干，请补齐后上传。")
+        return
     if len(df) > 5000:
         st.warning("文件超过 5000 行，将只处理前 5000 行。")
         df = df.iloc[:5000].copy()
@@ -364,6 +384,8 @@ def page_batch(cards: List[dict], selected: Optional[dict]) -> None:
                 nm = names_zh[j] if j < len(names_zh) else str(j)
                 out[f"prob_{nm}"] = [round(p["probs"][j], 6) if p.get("probs") else None for p in preds]
         st.success(f"完成 {len(preds)} 条预测。")
+        scores = out["difficulty_score"]
+        ui.metrics([("平均难度", f"{scores.mean():.3f}"), ("最小值", f"{scores.min():.3f}"), ("最大值", f"{scores.max():.3f}")])
         st.dataframe(out, width="stretch")
         counts = pd.Series([p["level_name_zh"] for p in preds]).value_counts()
         st.caption("预测等级分布")
@@ -402,8 +424,16 @@ def _collect_run_metrics(base_dirs: Optional[List[Path]] = None) -> pd.DataFrame
 
 
 def page_dashboard() -> None:
-    st.title("📊 实验看板")
-    st.caption("汇总 `results/runs/` 中的实验结果、Seed 集成与 Loss 曲线。")
+    ui.heading("实验看板", "比较不同模型的预测表现，查看训练曲线与误差分布。")
+    archive = ROOT / "results" / "summary_all_runs.csv"
+    if archive.exists():
+        rows = pd.read_csv(archive)
+        ui.metrics([("数据集", rows.dataset.nunique()), ("归档实验", len(rows)), ("随机种子", rows.seed.nunique()), ("任务类型", rows.task.nunique())])
+    for asset, label in [("overview", "同一随机种子下的模型对照"), ("diagnostics", "演示权重的误差分析"), ("loss", "演示权重的学习曲线")]:
+        figure = ROOT / "results" / "analysis" / f"{asset}.png"
+        if figure.is_file():
+            with st.expander(label, expanded=asset == "overview"):
+                st.image(str(figure), width="stretch")
     summary_csv = ROOT / "results" / "summary_mean_std.csv"
     runs_df = _collect_run_metrics([ROOT / "results" / "runs"])
     local_df = _collect_run_metrics([ROOT / "saved_models"])
@@ -513,12 +543,19 @@ def page_dashboard() -> None:
 
 
 def page_info() -> None:
-    st.title("📚 模型与数据集说明")
+    ui.heading("模型与数据", "查看模型结构、数据来源和各类难度标签的含义。")
+    ui.metrics([("中文驾考题","14,933"),("英语阅读题","111,809"),("科学问答","3,418")])
+    with st.expander("模型结构图", expanded=True):
+        figure = ROOT/"results/analysis/architecture.png"
+        if figure.is_file():
+            st.image(str(figure),width="stretch")
+        else:
+            st.caption("运行 python scripts/analyze.py 可生成结构图。")
     st.markdown(
         """
 ### 任务定义
 **题目难度预测（Question Difficulty Prediction / QDE）**：输入题目文本（可附带选项/上下文），
-预测 0–1 难度分数或有序难度等级。难度标签来自真实作答统计或专家/来源分级。
+预测 0–1 难度分数或有序难度等级。难度标签来自真实作答统计或回答者评价或学段。
 
 ### 模型
 - **Mean / Majority**：均值回归 / 多数类分类下界基线。
@@ -559,7 +596,7 @@ def page_info() -> None:
 ### 局限性与注意事项
 - 注意力权重只表示模型关注度，不等同于因果解释。
 - 题目难度受考生群体、考试环境等影响，模型预测仅供参考，不能替代专家审题与实测校准。
-- 不同数据集标签口径不同（作答错误率 / 学段 / 专家标注），跨数据集数值不可直接横向比较。
+- 不同数据集标签口径不同（作答错误率 / 学段 / 回答者评价），跨数据集数值不可直接横向比较。
 - 受限于课程项目算力与时间，超参数未做大规模搜索；可通过 `scripts/run_experiments.py` 复现完整流程。
 """
     )
@@ -569,26 +606,25 @@ def page_info() -> None:
 # Main
 # ---------------------------------------------------------------------------
 def main() -> None:
-    st.set_page_config(page_title="AI 赋能智慧教育 · 题目难度预测", page_icon="📚", layout="wide")
-    st.sidebar.title("📚 题目难度预测")
-    st.sidebar.caption("Question Difficulty Prediction · PyTorch")
-    nav = st.sidebar.radio("导航", ["单题预测", "批量预测", "实验看板", "模型与数据"], index=0)
+    st.set_page_config(page_title="EduDiff · 题目难度预测", layout="wide")
+    ui.setup()
+    nav = st.sidebar.radio("导航", ["单题预测", "批量预测", "试卷分析", "实验看板", "模型与数据"], index=0)
     cards = _discover_models()
-    selected = _model_selector(cards) if nav in ("单题预测", "批量预测") else None
+    selected = _model_selector(cards) if nav in ("单题预测", "批量预测", "试卷分析") else None
     if selected is not None:
-        st.sidebar.markdown("---")
-        st.sidebar.caption(f"数据集：{selected.get('dataset_display_name', selected['dataset'])}")
-        st.sidebar.caption(f"指标：{_primary_metric_text(selected)}")
-        st.sidebar.caption("推理设备：CPU")
-    elif nav in ("单题预测", "批量预测"):
+        ds = html.escape(selected.get("dataset_display_name", selected["dataset"]))
+        model = html.escape(MODEL_ZH.get(selected["model"], selected["model"]))
+        st.sidebar.markdown(f'<div class="sideinfo"><b>{model}</b><br>{ds}<br>CPU　·　Seed {selected.get("seed",42)}</div>',unsafe_allow_html=True)
+    elif nav in ("单题预测", "批量预测", "试卷分析"):
         st.sidebar.warning("暂无可用模型权重")
-    st.sidebar.markdown("---")
-    st.sidebar.caption("所有数据/权重/缓存均保存在项目目录内。")
+    st.sidebar.caption("实际难度因作答群体而异，预测结果仅供审题参考。")
 
     if nav == "单题预测":
         page_single(cards, selected)
     elif nav == "批量预测":
         page_batch(cards, selected)
+    elif nav == "试卷分析":
+        paper.page(selected, _get_predictor(selected) if selected else None)
     elif nav == "实验看板":
         page_dashboard()
     else:

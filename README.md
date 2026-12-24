@@ -1,8 +1,8 @@
-# AI 赋能智慧教育 · 题目难度预测（Question Difficulty Prediction）
+# AI 赋能智慧教育 · 题目难度预测（Question Difficulty Prediction / EduDiff）
 
 本项目是“AI + 教育”方向的课程与科研创新项目：基于 **PyTorch**，输入题目文本（及选项/上下文），自动预测题目难度（0–1 难度分或有序难度等级）。项目完成了从**数据下载与清洗、领域特征工程、多代神经网络模型复现与创新、Google Colab + Google Drive 断点续训全量实验、跨架构集成**到 **Streamlit Web 系统**的完整闭环。
 
-核心思路是“**经典复现 + 多维教育领域创新 + Colab/Drive 云端训练 + Web 端交互展示**”：
+核心思路是“**经典复现 + 多维教育领域创新 + Colab/Drive 云端训练 + EduDiff Web 交互展示**”：
 
 - **经典基线复现**：复现参考仓库 `karin0018/Question-Difficulty-Prediction`（与 `RandolphVI/Question-Difficulty-Prediction` 同源，Apache-2.0）中的 **Bi-LSTM + Attention** 思想（TARNN/TACNN 系列），并使用现代 PyTorch 2.x 重新实现（Packed Bi-LSTM + Float32 安全掩码注意力），同时提供 Mean/Majority、TF-IDF+Ridge/LogisticRegression 与无注意力 Bi-LSTM 消融对照。
 - **核心算法创新**：
@@ -13,9 +13,20 @@
   5. **旗舰架构 `QDP-Transformer`（`models/qdp_transformer.py`）**：采用更强预训练底座（中文 `hfl/chinese-roberta-wwm-ext`、英文 `roberta-base`（支持原生 BF16 + SDPA 加速，亦可经 `--encoder_name` 切换 `microsoft/deberta-v3-base`）），集成**顶层 4 层加权池化**、**Float32 token 注意力池化（支持子词合并可视化）**、心理测量门控融合、**分层学习率衰减（LLRD）**与 Cosine Warmup 调度；
   6. **验证集寻优的跨架构 Stacking 集成 + 严格 Unseen 测试评估**：在 `scripts/build_results.py` 中自动以 `predictions_val.csv` 寻优多架构融合权重并在 `predictions_test.csv` 单次评估；同时单独汇报剔除跨划分重复题干后的 `summary_unseen.csv` 真实泛化指标；
 - **Colab + Google Drive 断点续训全流程**：通过 `colab/QDP_Colab_Training.ipynb` 与 `scripts/run_colab.py`，支持 Drive 自动同步数据集与 HF 缓存、高速本地 SSD 训练 + epoch 级及 **epoch 内定时/抢占信号精确断点**原子同步至 Google Drive `MyDrive/QDP_AI_For_Edu`；
-- **Streamlit Web 展示**：支持单题预测、批量预测、注意力词元热力图（同时支持 `Bi-LSTM+Attn`、`MS-AttnNet` 与 `QDP-Transformer`）、26 维心理测量指标卡片及实验看板。
+- **EduDiff Streamlit Web 展示（组员新增前端）**：采用统一墨绿主题与离线 HTML/SVG 插画，提供**单题预测**（注意力词元热力图 + 26 维心理测量指标卡片 + 会话内最近预测）、**批量预测**（CSV 模板与导出）、**试卷分析**（整卷难度分布、困难题目标占比、优先复核题目与可打印 HTML 报告）、**实验看板**（多种子、Stacking、Unseen 与误差分析图）及**模型与数据**说明五个页面；支持 `Bi-LSTM+Attn`、`MS-AttnNet`、`QDP-Transformer` 与基础 Transformer 的在线推理。
 
 > 数据集许可说明：DT-QDC、RACE、RACE-C、QDIFF 数据仅限研究/教育用途且不允许再分发。本仓库**不包含真实数据集原始数据**，仅包含下载/清洗脚本与合成的 `data/sample.csv`（30 条合成样例）。真实数据及缓存均放在 `data/raw/`、`data/processed/`、`.cache/`（均已 gitignore）。
+
+## 项目组
+
+第 01 组 · 选题 3（题目难度预测）。以下分工表来自组员整合版本，姓名、学号与实际贡献由组员核对后填写：
+
+| 姓名 | 学号 | 计划分工 | 核对材料 |
+| --- | --- | --- | --- |
+|  |  | 数据处理与质量检查 | 三套数据的标签、划分和题干重叠统计 |
+|  |  | 模型复现与训练 | Bi-LSTM 对照、训练日志与损失曲线 |
+|  |  | 实验评估与误差分析 | 多种子指标、难题召回率和误判案例 |
+|  |  | Web 系统与项目维护 | 单题和批量测试、整卷导出、仓库与演示 |
 
 ---
 
@@ -25,12 +36,15 @@
 item/
 ├── AGENTS.md / request.md
 ├── README.md                       # 本文件
-├── requirements.txt                # 本地完整依赖（Python 3.10.11 venv）
+├── requirements.txt                # 直接依赖（Python 3.10–3.12；CUDA 版 torch 由 local_env.py 安装）
 ├── requirements-colab.txt          # Google Colab 轻量依赖（保留 Colab 原生 CUDA PyTorch）
 ├── .gitignore                      # 忽略 *.pyc、data/（除 sample.csv）、.venv/、.cache/、runs/ 等
-├── .streamlit/config.toml          # Streamlit 本地配置
-├── app.py                          # Streamlit Web 系统入口
-├── train.py                        # 统一训练/评估脚本（支持精确 epoch 内断点续训与 Drive 备份）
+├── .streamlit/config.toml          # Streamlit 本地配置（EduDiff 墨绿主题）
+├── app.py                          # EduDiff Streamlit Web 入口（5 个页面）
+├── interface.py / interface.css    # 前端展示组件：主题、SVG 插画、仪表盘与概率条
+├── paper.py                        # 试卷分析：整卷难度分布、复核建议与 HTML 报告导出
+├── start.bat                       # Windows 一键创建/检查 .venv 并启动 Web 系统
+├── train.py                        # 统一训练/评估脚本（支持 --file_path 自定义 CSV、epoch 内断点续训与 Drive 备份）
 ├── utils.py                        # 缓存重定向、tokenizer、指标、Cosine/Linear 调度、原子读写
 ├── inference.py                    # 模型发现与推理（含子词注意力合并与心理测量特征输出）
 ├── colab/
@@ -63,15 +77,23 @@ item/
 │   ├── local_env.py                # 本地环境检查 + 项目内安装 CUDA 版 PyTorch
 │   ├── train_status.py             # 读取 runs/ 查看 6 个阶段 completed/in_progress/pending 进度
 │   ├── build_results.py            # 汇总表、Unseen 泛化表、Seed/跨架构集成、Loss 图并更新 README
-│   └── pack_outputs.py             # 实验输出轻量打包（含 predictions_val / cross_ensemble）
+│   ├── pack_outputs.py             # 实验输出轻量打包（含 predictions_val / cross_ensemble）
+│   ├── analyze.py                  # 从归档结果重建总览/损失/误差/架构图（results/analysis）
+│   ├── report_figures.py           # 重建分布、规模对照、置信度等报告图与 CSV
+│   ├── verify_report.py            # 离线复算报告中的重叠、集成、置信度与案例
+│   └── paired_study.py             # QDIFF 3 seeds Bi-LSTM vs Bi-LSTM+Attn 配对复现
 ├── docs/
 │   ├── COLAB_TRAIN_GUIDE.md        # Google Colab + Google Drive 训练与断点续训详细操作手册
-│   ├── LOCAL_TRAIN_GUIDE.md        # 本地 GPU/CPU 训练操作手册
-│   └── plan.md                     # 项目计划与实验设计
-├── saved_models/                   # 本地演示权重
-├── results/                        # 实验结果、汇总表、图表
+│   ├── LOCAL_TRAIN_GUIDE.md        # 本地 GPU/CPU 训练与结果复核操作手册
+│   ├── plan.md                     # 项目计划与实验设计
+│   ├── demo_batch.csv / paper_dtqdc.csv / paper_qdiff.csv  # 前端批量预测/试卷分析示例
+│   └── screens/*.png               # 单题/批量/试卷分析/看板/模型数据页面截图
+├── saved_models/                   # 本地演示权重（含 QDIFF MS-AttnNet 有序演示模型）
+├── results/                        # 实验结果、汇总表、图表、analysis/ 与 paired/ 分析产物
 └── tests/
-    └── test_pipeline.py            # pytest 单元测试与断点续训/创新模块验证
+    ├── test_pipeline.py            # pytest 单元测试与断点续训/创新模块验证
+    ├── test_delivery.py            # 自定义 CSV 加载与打包模型推理验收测试
+    └── test_paper.py               # 试卷分析分组与 HTML 转义测试
 ```
 
 ---
@@ -82,7 +104,7 @@ item/
 |---|---|---|---|---|
 | **DT-QDC** | 中文，驾考理论题 | 11,944 / 1,493 / 1,496（共 14,933） | `wrongRate` ∈ [0,1] 连续难度；`difficulty` 1–5 等级 | GitHub: <https://github.com/wusj18/DT-QDC>；论文: <https://aclanthology.org/2020.coling-main.569/> |
 | **RACE++**（RACE + RACE-C） | 英文，阅读理解选择题 | 100,568 / 5,599 / 5,642（共 111,809） | 3 个有序等级：middle school=0 / high school=1 / college=2 | RACE: <https://huggingface.co/datasets/ehovy/race>；RACE-C: <https://huggingface.co/datasets/tasksource/race-c> |
-| **QDIFF Science QA（QA-data）** | 英文，科学问答 | 2,768 / 308 / 342（共 3,142） | `DifficultyFromAnswerer`：easy / medium / hard | GitHub: <https://github.com/VenkteshV/QDIFF_AIED_2022>；论文: <https://arxiv.org/abs/2207.01494> |
+| **QDIFF Science QA（QA-data）** | 英文，科学问答 | 2,768 / 308 / 342（共 3,418） | `DifficultyFromAnswerer`：easy / medium / hard | GitHub: <https://github.com/VenkteshV/QDIFF_AIED_2022>；论文: <https://arxiv.org/abs/2207.01494> |
 | **Sample（合成）** | 中英混合 | 18 / 6 / 6（共 30） | 合成 0–1 分数 + 3 级 | 本仓库 `data/sample.csv` |
 
 **下载完整数据**（如在本地使用，Colab 会自动下载并缓存到 Drive）：
@@ -155,17 +177,45 @@ py -3.10 -m venv .venv
 ### 2. 冒烟训练与单元测试
 
 ```bash
-.venv/Scripts/python.exe train.py --dataset sample --model ms_attn_net --task ordinal --epochs 3 --out_dir saved_models/demo
-.venv/Scripts/python.exe -m pytest -q tests/test_pipeline.py
+# 合成样例冒烟（可指定自定义 CSV：--file_path data/sample.csv）
+.venv/Scripts/python.exe train.py --dataset sample --file_path data/sample.csv --model ms_attn_net --task ordinal --epochs 3 --out_dir saved_models/demo
+.venv/Scripts/python.exe -m pytest -q
+# 可选：重建报告分析图 / 离线复算报告数据（均不训练、不下载题库）
+.venv/Scripts/python.exe scripts/analyze.py
+.venv/Scripts/python.exe scripts/report_figures.py
+.venv/Scripts/python.exe scripts/verify_report.py
 ```
 
-### 3. 启动 Streamlit Web 系统
+`--file_path` 可读取与 `data/sample.csv` 同表头的自定义 CSV：`id` 唯一、`split` 覆盖 train/val/test、`label` ∈ [0,1]、`class_label` 从 0 开始；`--dataset` 需选择与标签语义匹配的配置，不同数据使用独立 `--out_dir`。
+
+### 3. 启动 EduDiff Web 系统
 
 ```bash
+# Windows 也可直接双击 start.bat（首次会创建/检查 .venv 并安装 requirements.txt）
 .venv/Scripts/python.exe -m streamlit run app.py
 ```
 
-功能包含：**单题预测**（含词元注意力热力图 + 26 维心理测量复杂度面板）、**批量预测**（CSV 上传与导出）、**实验看板**（含多种子对比、跨架构 Stacking 集成与 Unseen 泛化表）、**模型与数据说明**。
+浏览器打开 `http://localhost:8501`（按 Ctrl+C 停止；只加载来源可信的权重）。界面和功能来自组员新增的前端模块（`interface.py` / `interface.css` / `paper.py`），所有 CSS/SVG 资源均离线内联，不依赖外网：
+
+- **单题预测**：默认加载可用的演示权重；支持“换个示例”、手动提交后保留当前模型最近 5 次题干摘要与分数（仅会话内，可清空）；显示难度仪表盘、等级概率/有序边界概率，以及可悬停查看权重的词元注意力热力图和 26 维心理测量特征卡片；回归显示预计错误率（%），分类/有序显示归一化难度值（不表示答错概率）；
+- **批量预测**：下载当前领域的 CSV 模板（DT-QDC 使用 `docs/demo_batch.csv`），上传后逐题预测并下载结果；最多处理前 5,000 行，空白题干会报错；显示平均/最小/最大难度与等级分布；
+- **试卷分析（新增）**：支持 DT-QDC 与 QDIFF 的示例整卷（各 10 题，`docs/paper_*.csv`）或上传 1–5,000 题 CSV；中文驾考按 1–2 / 3 / 4–5 级分为简单/中等/困难，科学题沿用三级；可调整困难题目标占比（默认 20% 仅作示例），输出组卷建议、优先复核题目、全卷明细，并可下载包含题干的 HTML 报告（可在浏览器打印为 PDF）；
+- **实验看板**：展示 68-run 汇总、Seed/跨架构 Stacking 集成、Unseen 泛化表、数据集概览、Loss 曲线及 `results/analysis/` 中的模型对照与误差分析图；
+- **模型与数据**：展示模型结构图 `results/analysis/architecture.png`、各模型说明、数据集来源/许可/规模（中文驾考 14,933；英语阅读 111,809；科学问答 3,418）与局限性说明。
+
+> RACE++ 与大型预训练模型仅附实验记录、未随仓库打包权重；如需在线推理，把包含 `best_model.pt` 与 `model_card.json` 的完整目录放到 `saved_models/`（并准备对应分词器）。完整数据下载与全量训练见 [`docs/COLAB_TRAIN_GUIDE.md`](docs/COLAB_TRAIN_GUIDE.md) 与 [`docs/LOCAL_TRAIN_GUIDE.md`](docs/LOCAL_TRAIN_GUIDE.md)。
+
+**页面截图**（`docs/screens/`）：
+
+![单题预测](docs/screens/single.png)
+
+![批量预测](docs/screens/batch.png)
+
+![试卷分析](docs/screens/paper.png)
+
+![实验看板](docs/screens/dashboard.png)
+
+![模型与数据](docs/screens/info.png)
 
 ---
 
@@ -289,6 +339,37 @@ py -3.10 -m venv .venv
   - **DT-QDC 短文本模型互补性**：规则较固定的驾考短文本上 `bert-base-chinese` 单模型 RMSE（`0.1173`）略低于 `qdp_transformer`（`0.1228`），但与 `ms_attn_net`（占 Stacking 权重 `25.9%`）及 `qdp_transformer` 强互补，融合后压低至 `0.1130`（R² `0.4496`）。
   - **小验证集 Stacking 风险**：DT-QDC（val 1,493）与 RACE++（val 5,599）上 Stacking 全面最优；QDIFF 验证集仅 308 条，500 组 Dirichlet 权重搜索会轻度过拟合验证集（测试集 `0.6813` 略低于最优单模型 `0.7076`）。
 
+### 补充实验：QDIFF 3-seed 配对复现（新增，来自组员 CPU 追加实验）
+
+在同一 CPU 环境以 seed 42/43/44 配对训练 QDIFF 普通分类，比较基础 Bi-LSTM 与加入注意力后的模型（AUC 为三类一对其余宏平均，可从 `results/paired/paired.csv` 与逐题预测复算）：
+
+| 模型 | ACC | Macro-F1 | Macro-AUC | 未见题干 ACC |
+| --- | --- | --- | --- | --- |
+| Bi-LSTM | 0.6647 ± 0.0138 | 0.6408 ± 0.0124 | 0.7997 ± 0.0165 | 0.6336 |
+| Bi-LSTM + Attention | 0.6618 ± 0.0199 | 0.6368 ± 0.0134 | 0.8056 ± 0.0068 | 0.6217 |
+
+三次运行**未显示注意力带来稳定的准确率提升**（Macro-AUC 略高，但 ACC/Macro-F1/未见题干 ACC 未提升）；另行训练的 **MS-AttnNet 有序分类演示权重**在 QDIFF 上 ACC 为 **0.6053**、Macro-F1 为 **0.5814**。这 7 次新训练独立于原始 68 条归档记录，复现脚本为 `scripts/paired_study.py`（会覆盖 `results/paired/`，保留原始归档请在副本运行）。
+
+### 误差分析、置信度与逐题核对
+
+`scripts/analyze.py` 与 `scripts/report_figures.py` 可离线重建报告图与统计（输入为归档汇总、`results/paired/` 预测与 `saved_models/` 演示权重；输出位于 `results/analysis/`），`scripts/verify_report.py` 可在 CPU 上复算报告数据，不下载完整题库、不覆盖训练记录：
+
+- **配对逐题核对**：seed 42 时 Bi-LSTM 与 Bi-LSTM+Attn 在 QDIFF 测试集有 **33 道题**对错不同，但净差仅 **1 题**（`results/analysis/paired_outcomes.csv`）；
+- **置信度分析**：QDIFF 分类演示权重最高类别概率 ≥90% 的 **149 道题**中判对 **113 道**（`results/analysis/confidence.csv`）；置信度是类别概率，不能视为考试错误率；
+- **驾考回归分组**：按预测错误率分组，偏差 = 预测均值 − 实测均值（`results/analysis/regression_bins.csv`）；
+- **难题复核效果**：DT-QDC 测试集第 4、5 级题共 **486 道**，按预测错误率从高到低检查前 **150 道**命中 **115 道**（命中率 76.7%，覆盖率 23.7%）；
+- **输入消融案例**：两道自编题生成七种输入；学校门口一题保留选项时预计错误率 **7.45%**，删除选项后 **17.52%**（网页显示 7.4% / 17.5%），均为模型预测、无学生实测数据。
+
+![同种子模型对照](results/analysis/overview.png)
+
+![训练与验证损失](results/analysis/loss.png)
+
+![误差分布与混淆矩阵](results/analysis/diagnostics.png)
+
+![模型规模与分类表现](results/analysis/profile.png)
+
+![模型结构图](results/analysis/architecture.png)
+
 ### Loss 曲线
 
 <!-- LOSS_FIGURES_START -->
@@ -332,13 +413,14 @@ py -3.10 -m venv .venv
 
 ### 本地验证结果（CPU 演示模型，单 seed，非最终多 seed 结果）
 
-本地使用项目内 `.venv`（Python 3.10.11，CPU）训练了以下演示模型，权重已放在 `saved_models/`，可直接用于 Web 应用演示；正式多 seed / 全量创新模型结果请以 Colab GPU 实验输出为准。
+本地使用项目内 `.venv`（Python 3.10.11，CPU）训练了以下演示模型，权重已放在 `saved_models/`，可直接用于 EduDiff Web 应用演示；正式 68-run 多 seed / 全量创新模型结果见上方结果表。
 
 | 数据集 | 任务 | 模型 | 输入 | Seed | 测试集指标 | 说明 |
 |---|---|---|---|---|---|---|
 | DT-QDC | 回归 0–1 | Bi-LSTM + Attention | qo | 42 | RMSE=0.1277, MAE=0.0976, Pearson=0.5470, Spearman=0.5750, R²=0.2969；Level-MacroF1=0.2486, Level-QWK=0.4198 | 12 epoch 上限，早停于 epoch 7（best epoch 2，val RMSE=0.1264），CPU 约 7.3 分钟 |
 | QDIFF | 分类 | Bi-LSTM + Attention | q | 42 | Acc=0.6696, Macro-F1=0.6473, QWK=0.5411, Ord-MAE=0.4035 | 12 epochs（best epoch 7，val Macro-F1=0.6641），约 72 秒 |
 | QDIFF | 有序分类（CORAL） | Bi-LSTM + Attention | q | 42 | Acc=0.6287, Macro-F1=0.6047, QWK=0.5042, Ord-MAE=0.4474 | 早停于 epoch 11（best epoch 6，val Macro-F1=0.6838），约 67 秒 |
+| QDIFF | 有序分类（OrderedLogit） | MS-AttnNet | q | 42 | Acc=0.6053, Macro-F1=0.5814 | 组员新增演示权重（`saved_models/qdiff/ms_attn_net_ordinal_q_seed42`），可用于“试卷分析”页体验 |
 
 **本地演示模型 Loss 曲线**（完整汇总见 `results/local_demo/summary_table.md`）：
 
@@ -352,6 +434,7 @@ py -3.10 -m venv .venv
 
 ## 参考资料与引用
 
+- 组内原始工程：<https://github.com/Tony142857/AI4Edu-Question-Difficulty-Prediction>（本 README 与代码在其基础上融合组员前端与分析更新）。
 - 参考代码：`karin0018/Question-Difficulty-Prediction`（<https://github.com/karin0018/Question-Difficulty-Prediction>，Apache-2.0，与 `RandolphVI/Question-Difficulty-Prediction` 同源）。
 - Huang et al., *Question Difficulty Prediction for READING Problems in Standard Tests*, AAAI 2017（TACNN）.
 - Qiu et al., *Question Difficulty Prediction for Multiple Choice Problems in Medical Exams*, CIKM 2019（DAN）.
@@ -359,7 +442,7 @@ py -3.10 -m venv .venv
 - Benedetto et al., *A Survey on Recent Approaches to Question Difficulty Estimation from Text*, ACM Computing Surveys 2023.
 - Thuy et al., *Ordinality in Discrete-level Question Difficulty Estimation: Introducing Balanced DRPS and OrderedLogitNN*, arXiv:2507.00736, 2025.
 - Cao et al., *Rank Consistent Ordinal Regression for Neural Networks with Application to Age Estimation*（CORAL）, Pattern Recognition Letters 2020.
-- Devlin et al., *BERT*; Sanh et al., *DistilBERT*; Cui et al., *Chinese-RoBERTa-wwm-ext*; He et al., *DeBERTaV3*.
+- Devlin et al., *BERT*; Sanh et al., *DistilBERT*; Cui et al., *Chinese-RoBERTa-wwm-ext*; He et al., *DeBERTaV3*；QDIFF 数据集与 CORAL/BERT 论文链接见 <https://arxiv.org/abs/2207.01494>、<https://arxiv.org/abs/1901.07884>、<https://arxiv.org/abs/1810.04805>。
 
 ---
 

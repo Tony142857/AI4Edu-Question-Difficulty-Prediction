@@ -52,3 +52,16 @@
 - [x] 本地 `.venv` pytest 全量单元测试（含离线 Transformer、`MS-AttnNet`、`QDP-Transformer`、epoch 内外 + Drive 备份恢复断点续训、跨架构 Stacking、Colab 打包校验与 Notebook 格式校验）通过。
 - [x] Google Drive 创建 `QDP_AI_For_Edu/` 并上传干净源码、源码压缩包、Notebook 与操作手册。
 - [x] 用户在 Google Colab 运行 `QDP_Colab_Training.ipynb` 完成全量 68/68 runs 实验，已同步 `qdp_colab_outputs.zip` 至本地、生成 61 张 Loss 曲线与全部汇总/集成表并更新 `README.md`。
+
+---
+
+## 10. 组员前端与结果分析合并（最新版本）
+
+在原始 68-run 实验结果与本地/Colab 训练流程基础上，合并了组员在代码托管平台提交的前端与误差分析更新：
+
+- **EduDiff 前端界面**：`interface.py` / `interface.css` / `paper.py` / `.streamlit/config.toml` / `start.bat`，新增“试卷分析”页面（整卷难度分布、困难题目标占比、优先复核题目、HTML 报告导出）与统一墨绿主题、离线 SVG 插画、会话内预测记录；`app.py` 导航为：单题预测 / 批量预测 / 试卷分析 / 实验看板 / 模型与数据；
+- **数据与接口修正**：QDIFF QA-data 总条目修正为 3,418（2,768 + 308 + 342，原文档 3,142 为笔误）；`train.py` / `data_pipeline/load_dataset_bundle` 新增 `--file_path` 自定义 CSV 读取与校验；
+- **追加实验与分析**：`scripts/paired_study.py`（QDIFF 3-seed Bi-LSTM vs Bi-LSTM+Attn 配对复现）、`scripts/analyze.py`、`scripts/report_figures.py`、`scripts/verify_report.py`；新增 `results/paired/`、`results/analysis/`、`docs/screens/` 与 `docs/paper_*.csv`；
+- **新增演示权重**：`saved_models/qdiff/ms_attn_net_ordinal_q_seed42/`（QDIFF MS-AttnNet 有序分类，ACC 0.6053 / Macro-F1 0.5814）；
+- **测试**：新增 `tests/test_delivery.py`（自定义 CSV 与打包模型推理验收）与 `tests/test_paper.py`（试卷分析分组/HTML 转义），`tests/test_pipeline.py` 补充了 L4 默认参数单元测试的离线桩。
+

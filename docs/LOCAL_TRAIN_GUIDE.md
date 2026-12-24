@@ -230,3 +230,60 @@ results/runs/<run_name>/
 ```
 
 默认只带已完成 run 的指标/日志/预测/曲线与 ≤90MB 的 `best_model.pt`（Bi-LSTM 等），跳过完整 checkpoint 与大型 Transformer 权重；`--max_model_mb` 或 `--include_transformer_models` 可调整。
+
+---
+
+## 7. 结果复核与追加实验（组员更新合并）
+
+> 以下内容来自组员在代码托管平台的补充；原始归档记录反映当时实际运行情况，复跑时请把结果放到独立目录，避免覆盖 `results/runs/` 归档与 `results/paired/`。
+
+### 7.1 检查计划（不训练）
+
+```bash
+.venv/Scripts/python.exe scripts/run_experiments.py --stage all --dry_run
+```
+
+该命令只列出各阶段将执行的训练命令，不会开始训练；原始 68 条归档需区分不同任务、模型与种子数。
+
+### 7.2 优先复核小数据集（QDIFF）
+
+```bash
+.venv/Scripts/python.exe scripts/download_data.py --datasets qdiff
+.venv/Scripts/python.exe scripts/prepare_data.py --datasets qdiff
+.venv/Scripts/python.exe scripts/run_experiments.py --stage core --datasets qdiff --device cpu --output_root results/runs/check
+.venv/Scripts/python.exe scripts/build_results.py --runs_dir results/runs/check --results_dir results/runs/check_summary
+```
+
+普通分类比较 ACC 与 Macro-F1，有序分类另看 QWK 和等级误差。使用 `scripts/paired_study.py` 可单独复核 QDIFF 的 Bi-LSTM vs Bi-LSTM+Attn 三对随机种子实验（默认写入 `results/paired/`，会覆盖现有追加归档；保留原记录请在副本运行或使用 `--collect-only` 复用已有 `results/runs/paired`）。
+
+### 7.3 全量训练
+
+```bash
+.venv/Scripts/python.exe scripts/download_data.py --datasets dtqdc racepp qdiff
+.venv/Scripts/python.exe scripts/prepare_data.py --datasets dtqdc racepp qdiff
+.venv/Scripts/python.exe scripts/run_experiments.py --stage all --device auto --output_root results/runs/full
+.venv/Scripts/python.exe scripts/build_results.py --runs_dir results/runs/full --results_dir results/runs/full_summary
+```
+
+预训练权重与分词器需要联网下载。重新生成的指标和图保存在 `full_summary`，历史归档图表位于 `results/figures`。训练结束后检查各运行目录的 `metrics.json`、`history.csv`、`predictions_test.csv` 与 `_SUCCESS.json`；控制台中断时先用 `scripts/train_status.py --runs_dir results/runs/full` 检查完成状况，再查看 `scripts/run_experiments.py --help` 中的续训选项。
+
+### 7.4 报告分析与离线复算（组员新增脚本）
+
+```bash
+.venv/Scripts/python.exe scripts/analyze.py          # 重建 results/analysis 的总览/损失/误差/架构图
+.venv/Scripts/python.exe scripts/report_figures.py   # 重建分布/规模对照/置信度图与 CSV
+.venv/Scripts/python.exe scripts/verify_report.py    # 只读复算报告：重叠、集成、置信度、案例
+```
+
+- 同种子对比必须同时固定任务、数据划分与输入模式；新旧运行分开保存；
+- 对 QDIFF，从逐题预测计算宏平均 OvR AUC，不能从 ACC 反推；
+- 只对训练中未出现的题干评估时，应检查实际分母（`summary_unseen.csv`）；训练集下采样和文本规范化也会影响比较；
+- 工程只跟踪合成样例；不得把下载的数据、训练缓存、云端账号或密码提交到公开仓库。
+
+### 7.5 自定义 CSV 与前端入口
+
+- 训练可用 `--file_path` 直接读取自定义 CSV（沿用 `data/sample.csv` 表头：`id` 唯一、`split` 覆盖 train/val/test、`label` ∈ [0,1]、`class_label` 从 0 开始；`--dataset` 选择匹配的标签配置）。
+- 前端入口为 `app.py`（EduDiff 五个页面），界面组件在 `interface.py` / `interface.css`，试卷分析在 `paper.py`；Windows 可双击 `start.bat` 启动，或：
+  ```bash
+  .venv/Scripts/python.exe -m streamlit run app.py
+  ```

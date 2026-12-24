@@ -1088,6 +1088,8 @@ def test_nan_loss_aborts_fast_without_corrupt_checkpoint(tmp_path, monkeypatch):
 
 
 def test_l4_auto_batch_size_and_lr_scaling(monkeypatch):
+    # This unit test exercises hardware defaults without downloading RACE++.
+    monkeypatch.setattr(train, "load_dataset_bundle", lambda name, **kw: ({"num_classes": 3}, {}))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 
     # Simulate NVIDIA L4 (23.7 GB)

@@ -1,0 +1,97 @@
+{
+  "dataset": "qdiff",
+  "dataset_display_name": "QDIFF Science QA（英文科学问答）",
+  "language": "en",
+  "model": "ms_attn_net",
+  "task": "ordinal",
+  "input_mode": "q",
+  "seed": 42,
+  "num_classes": 3,
+  "class_names": [
+    "easy",
+    "medium",
+    "hard"
+  ],
+  "class_names_zh": [
+    "简单",
+    "中等",
+    "困难"
+  ],
+  "created_at": "2026-12-23 16:28:18",
+  "environment": {
+    "python": "3.12.4",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "torch": "2.9.1+cpu",
+    "device": "cpu",
+    "cuda_available": false,
+    "transformers": "4.57.3"
+  },
+  "model_name": "ms_attn_net",
+  "max_len": 128,
+  "class_score_centers": [
+    0.0,
+    0.5,
+    1.0
+  ],
+  "label_thresholds": [
+    0.25,
+    0.75
+  ],
+  "model_kwargs": {
+    "vocab_size": 2250,
+    "embed_dim": 192,
+    "hidden_dim": 160,
+    "num_layers": 2,
+    "dropout": 0.3,
+    "num_classes": 3,
+    "task": "ordinal",
+    "pad_id": 0,
+    "num_features": 26,
+    "use_psych_features": true,
+    "aux_ordinal": false
+  },
+  "encoder_name": null,
+  "tokenizer_name": null,
+  "monitor": "macro_f1",
+  "resolved_hyperparams": {
+    "epochs": 10,
+    "batch_size": 64,
+    "grad_accum_steps": 1,
+    "lr": 0.001,
+    "weight_decay": 0.001,
+    "dropout": 0.3,
+    "warmup_ratio": 0.1,
+    "scheduler": "cosine",
+    "llrd": 1.0,
+    "head_lr_mult": 1.0,
+    "grad_clip": 1.0,
+    "patience": 5,
+    "reg_loss": "huber",
+    "class_weight": false,
+    "label_smoothing": 0.0,
+    "use_psych_features": true,
+    "rank_loss_weight": 0.0,
+    "aux_ordinal_weight": 0.0,
+    "drps_weight": 0.3,
+    "ordinal_balanced": true,
+    "grad_checkpointing": false,
+    "seed": 42,
+    "balance_train": false,
+    "max_samples": null,
+    "use_amp": true,
+    "amp_dtype": "auto"
+  },
+  "command": "train.py --dataset qdiff --model ms_attn_net --task ordinal --epochs 10 --batch_size 64 --seed 42 --device cpu --num_workers 0 --no-save_full_checkpoint --out_dir saved_models/qdiff/ms_attn_net_ordinal_q_seed42",
+  "split_sizes": {
+    "train": 2768,
+    "val": 308,
+    "test": 342
+  },
+  "vocab_size": 2250,
+  "min_freq": 2,
+  "balance_train": false,
+  "reg_loss": null,
+  "class_weight": false,
+  "label_smoothing": 0.0,
+  "use_psych_features": true
+}
